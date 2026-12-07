@@ -132,10 +132,7 @@ class MainActivity : Activity() {
             setOnClickListener { confirmResetAll() }
         })
         row.addView(Ui.button(this, "配置应用到全部", false).apply {
-            setOnClickListener {
-                ConfigStore.applyToAll(this@MainActivity, ConfigStore.load(this@MainActivity))
-                toast("配置已应用到全部实例")
-            }
+            setOnClickListener { chooseProfileForAll() }
         })
         row.addView(Ui.button(this, "导出配置", false).apply {
             setOnClickListener { exportConfig() }
@@ -175,7 +172,10 @@ class MainActivity : Activity() {
             bankViews[i] = null
         }
 
-        val columns = if (resources.displayMetrics.widthPixels >= 1200) 2 else 1
+        // widthPixels is physical pixels. On a 1220 px / 3x phone that is only
+        // ~407dp, so using the pixel value selected two columns on a portrait
+        // phone and squeezed every card. Layout uses dp instead.
+        val columns = if (resources.configuration.smallestScreenWidthDp >= 720) 2 else 1
         var row: LinearLayout? = null
         for (i in 0 until count) {
             if (i % columns == 0) {
@@ -356,6 +356,20 @@ class MainActivity : Activity() {
             putExtra("slot", slot)
             putExtra("log_mode", logMode)
         })
+    }
+
+    private fun chooseProfileForAll() {
+        val root = ConfigStore.load(this)
+        val names = ConfigStore.profileNames(root).toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("选择要同步到全部实例的配置方案")
+            .setItems(names) { _, which ->
+                ConfigStore.applyProfileToAll(this, root, names[which])
+                toast("配置「${names[which]}」已同步到全部实例")
+                refreshStatus()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun sendControl(action: String, slot: Int) {

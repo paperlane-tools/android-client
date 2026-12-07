@@ -283,8 +283,7 @@ object ConfigDialog {
                                         position: Int, id: Long) {
                 if (loading) return
                 val name = names[position]
-                val cfg = if (slot >= 0) ConfigStore.resolved(root, slot)
-                else ConfigStore.profile(root, name)
+                val cfg = ConfigStore.profile(root, name)
                 loadIntoForm(cfg, name)
             }
 
@@ -332,9 +331,11 @@ object ConfigDialog {
         fun persist(apply: Boolean) {
             val name = selectedProfile()
             val cfg = collect()
+            val previousName = if (slot >= 0) ConfigStore.assignment(root, slot) else name
             if (slot >= 0) {
+                val override = ConfigStore.diffFromProfile(root, name, cfg)
                 ConfigStore.assign(root, slot, name)
-                ConfigStore.setOverride(root, slot, cfg)
+                ConfigStore.setOverride(root, slot, override)
             } else {
                 ConfigStore.setProfile(root, name, cfg)
             }
@@ -348,8 +349,11 @@ object ConfigDialog {
                 if (slot >= 0) {
                     ConfigStore.applyToSlot(activity, root, slot)
                     if (key.isNotEmpty()) ConfigStore.setSlotApiKey(activity, slot, key)
+                    else if (name != previousName) {
+                        ConfigStore.setSlotApiKey(activity, slot, null)
+                    }
                 } else {
-                    ConfigStore.applyToAll(activity, root)
+                    ConfigStore.applyProfileToAll(activity, root, name)
                 }
             }
             Toast.makeText(activity,

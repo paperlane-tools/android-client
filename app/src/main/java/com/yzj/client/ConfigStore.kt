@@ -189,6 +189,19 @@ object ConfigStore {
             merge(override(root, slot))
         }
 
+    fun diffFromProfile(root: JSONObject, profileName: String, cfg: JSONObject): JSONObject =
+        JSONObject().apply {
+            val base = profile(root, profileName)
+            val it = cfg.keys()
+            while (it.hasNext()) {
+                val key = it.next()
+                if (key == API_KEY) continue
+                val value = cfg.opt(key)
+                if (value == null || value == JSONObject.NULL) continue
+                if (base.opt(key)?.toString() != value.toString()) put(key, value)
+            }
+        }
+
     private fun JSONObject.merge(src: JSONObject) {
         val it = src.keys()
         while (it.hasNext()) {
@@ -227,6 +240,14 @@ object ConfigStore {
         val cfg = resolved(root, slot)
         val prefs = context.getSharedPreferences(GM_PREFS, Context.MODE_PRIVATE)
         val editor = prefs.edit()
+        val configKeys = mutableSetOf<String>()
+        val defaultKeys = defaults().keys()
+        while (defaultKeys.hasNext()) configKeys.add(defaultKeys.next())
+        val cfgKeys = cfg.keys()
+        while (cfgKeys.hasNext()) configKeys.add(cfgKeys.next())
+        configKeys.forEach { key ->
+            if (key != API_KEY) editor.remove("slot$slot:$key")
+        }
         val it = cfg.keys()
         while (it.hasNext()) {
             val k = it.next()
@@ -246,6 +267,21 @@ object ConfigStore {
 
     fun applyToAll(context: Context, root: JSONObject) {
         for (slot in 0 until InstanceStore.count(context)) applyToSlot(context, root, slot)
+    }
+
+    fun applyProfileToAll(context: Context, root: JSONObject, profileName: String) {
+        for (slot in 0 until InstanceStore.count(context)) {
+            assign(root, slot, profileName)
+            setOverride(root, slot, JSONObject())
+            val key = getProfileApiKey(context, profileName)
+            if (key.isNullOrEmpty()) {
+                SecureStore.remove(context, SecureStore.slotApiKeyName(slot))
+            } else {
+                SecureStore.put(context, SecureStore.slotApiKeyName(slot), key)
+            }
+            applyToSlot(context, root, slot)
+        }
+        save(context, root)
     }
 
     fun clearSlotPrefs(context: Context, slot: Int) {

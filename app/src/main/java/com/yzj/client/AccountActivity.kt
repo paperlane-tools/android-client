@@ -76,6 +76,7 @@ abstract class AccountActivity : Activity() {
     private var vaultRestoreTried = false
     private var qrBridgeAt = 0L
     private var resetInProgress = false
+    private var protectedPageUrl = TASK_URL
 
     private val controlReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -112,10 +113,10 @@ abstract class AccountActivity : Activity() {
 
         toolbar.addView(toolButton("返回") { webView?.let { if (it.canGoBack()) it.goBack() } })
         toolbar.addView(toolButton("刷新") { webView?.reload() })
-        toolbar.addView(toolButton("任务") { webView?.loadUrl(TASK_URL) })
-        toolbar.addView(toolButton("资料") { webView?.loadUrl(MATERIAL_URL) })
+        toolbar.addView(toolButton("任务") { openProtectedPage(TASK_URL) })
+        toolbar.addView(toolButton("资料") { openProtectedPage(MATERIAL_URL) })
         toolbar.addView(toolButton("扫码登录") {
-            QrLogin.show(this, accountSlot) { webView?.loadUrl(TASK_URL) }
+            QrLogin.show(this, accountSlot) {}
         })
         toolbar.addView(toolButton("导入文件") { importSession() })
         toolbar.addView(toolButton("粘贴登录态") { importSessionFromClipboard() })
@@ -206,6 +207,11 @@ abstract class AccountActivity : Activity() {
             override fun onPageFinished(v: WebView, url: String?) {
                 status?.text = "实例 ${accountSlot + 1}：已加载 ${safePage(url)}"
                 appendLog("info", "页面已加载 ${safePage(url)}")
+                if (url?.contains("/spoc/html/stud_task.html") == true) {
+                    protectedPageUrl = TASK_URL
+                } else if (url?.contains("/spoc/html/stud_material.html") == true) {
+                    protectedPageUrl = MATERIAL_URL
+                }
                 if (resetInProgress) {
                     // The login page can repopulate storage while loading. Clear
                     // once more after it settles, and never restore the vault.
@@ -396,31 +402,46 @@ abstract class AccountActivity : Activity() {
             val js = "(function(){var d=$session;for(var k in d){" +
                 "if(Object.prototype.hasOwnProperty.call(d,k)){" +
                 "sessionStorage.setItem(k,String(d[k]));}}return true;})()"
-            view.evaluateJavascript(js) { view.loadUrl(TASK_URL) }
+            view.evaluateJavascript(js) { view.loadUrl(protectedPageUrl) }
         }
     }
 
     fun evaluateSessionScript(js: String) {
-        webView?.evaluateJavascript(js) { webView?.loadUrl(TASK_URL) }
+        webView?.evaluateJavascript(js) { webView?.loadUrl(protectedPageUrl) }
     }
 
     /** Finish a unified-portal QR login through the site's SSO bridge. */
     fun completeQrLogin(token: String, authType: Int = 0) {
-        qrBridgeAt = System.currentTimeMillis()
+        val startedAt = System.currentTimeMillis()
+        qrBridgeAt = startedAt
         appendLog("info", "扫码确认成功，正在通过 SSO 桥接页完成登录")
         webView?.loadUrl(ssoUrl(token, authType))
-        uiHandler.postDelayed({
-            if (System.currentTimeMillis() - qrBridgeAt < 5000) return@postDelayed
-            webView?.evaluateJavascript(
-                "JSON.stringify({token:!!sessionStorage.getItem('reslibAuthtoken')," +
-                    "userInfo:!!sessionStorage.getItem('userInfo'),href:location.href})"
-            ) { value ->
-                if (value != null && value.contains("\"userInfo\":false")) {
-                    status?.text = "实例 ${accountSlot + 1}：扫码后未拿到用户信息"
-                    toast("扫码桥接未拿到用户信息，请重新扫码；课堂/资源库模式要选对")
-                }
+        waitForQrBridge(startedAt, 0)
+    }
+
+    private fun waitForQrBridge(startedAt: Long, attempt: Int) {
+        if (qrBridgeAt != startedAt || isFinishing) return
+        val view = webView ?: return
+        view.evaluateJavascript(
+            "JSON.stringify({token:!!sessionStorage.getItem('reslibAuthtoken')," +
+                "userInfo:!!sessionStorage.getItem('userInfo')})"
+        ) { value ->
+            val ready = value != null && value.contains("\"token\":true") &&
+                value.contains("\"userInfo\":true")
+            if (ready) {
+                qrBridgeAt = 0L
+                vaultRestoreTried = false
+                appendLog("info", "扫码桥接完成，返回 ${safePage(protectedPageUrl)}")
+                view.loadUrl(protectedPageUrl)
+                return@evaluateJavascript
             }
-        }, 6500)
+            if (attempt >= 25) {
+                status?.text = "实例 ${accountSlot + 1}：扫码后未拿到完整用户信息"
+                toast("扫码桥接未完成，请重新扫码；课堂/资源库模式要选对")
+                return@evaluateJavascript
+            }
+            uiHandler.postDelayed({ waitForQrBridge(startedAt, attempt + 1) }, 1000)
+        }
     }
 
     private fun ssoUrl(token: String, authType: Int): String =
@@ -528,6 +549,12 @@ abstract class AccountActivity : Activity() {
         }
     }
 
+    private fun openProtectedPage(url: String) {
+        protectedPageUrl = url
+        vaultRestoreTried = false
+        webView?.loadUrl(url)
+    }
+
     private fun preparePendingReset() {
         resetInProgress = true
         vaultRestoreTried = true
@@ -574,7 +601,9 @@ abstract class AccountActivity : Activity() {
                 slot:slot,
                 prevSession:sessionStorage.getItem('yzj_probe'),
                 prevLocal:localStorage.getItem('yzj_probe'),
-                bank:Object.keys(GM_getValue('answerBank',{})||{}).length
+                bank:Object.keys(GM_getValue('answerBank',{})||{}).length,
+                provider:(window.__yzj&&window.__yzj.CFG&&window.__yzj.CFG.provider)||'',
+                model:(window.__yzj&&window.__yzj.CFG&&window.__yzj.CFG.model)||''
               };
               var pending=2;
               function done(key,value){

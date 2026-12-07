@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| 版本 | v1.0.1（正式签名版） |
+| 版本 | v1.0.2（正式签名版） |
 | 形态 | Android App（Kotlin + WebView） |
 | 内置脚本 | quiz-helper v1.6.7 / materials-helper v1.3.1 |
-| 安装包 | [Releases](https://github.com/paperlane-tools/android-client/releases)（当前 `v1.0.1` 正式签名 APK） |
+| 安装包 | [Releases](https://github.com/paperlane-tools/android-client/releases)（当前 `v1.0.2` 正式签名 APK） |
 
 > **适用平台：易智教云课堂（`csgmooc.com`，含其移动端页面）**
 > 内置的两个脚本分别对应该平台的「刷题」和「资料」；其他平台的页面不会生效。
@@ -20,7 +20,7 @@
 WebView 里，用 Android 多进程 + `WebView.setDataDirectorySuffix` 做账号隔离，
 用原生 HTTP 桥接解决 AI 接口的 CORS 问题。
 
-## 当前能力（v1.0.1）
+## 当前能力（v1.0.2）
 
 - 默认 2 个实例，主界面可添加到 6 个；实例 1~6 分别运行在
   `:acct0` 到 `:acct5` 六个独立进程。
@@ -91,7 +91,7 @@ E:\yzj-js\android-client\app\build\outputs\apk\debug\app-debug.apk
 正式版下载：
 
 ```
-https://github.com/paperlane-tools/android-client/releases/tag/v1.0.1
+https://github.com/paperlane-tools/android-client/releases/tag/v1.0.2
 ```
 
 一键构建并安装到 MuMu：
@@ -187,6 +187,11 @@ adb -s 127.0.0.1:16384 push work\session_storage.json /sdcard/Android/data/com.y
 > v1.0.1 修复 Android 图片下载：原生桥新增二进制响应通道，`responseType=blob`
 > 不再被当作 UTF-8 文本；图片请求会带 WebView Cookie 与 Referer。页面 fetch
 > 失败时，站点接口自动改走原生通道；内置刷题脚本同步到 v1.6.7。
+>
+> v1.0.2 修复任务/资料页重复登录：扫码后等 SSO 桥接写入完整 userInfo，再返回
+> 原来的任务或资料页；页面跳转时会重新检查并恢复加密会话。配置同步现在会让
+> 用户明确选择“配置一/配置二”并分配给全部实例，同时清除旧覆盖项，实例覆盖只
+> 保存与基础方案的差异。手机竖屏改用 dp 判断卡片列数，不再把 1220px 手机误判为平板。
 
 ### 逆向核对结果
 
