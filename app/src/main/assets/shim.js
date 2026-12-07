@@ -34,6 +34,31 @@
     }
   };
 
+  window.__yzjXhrBinaryDone = function (id, status, base64, mime, headers) {
+    var p = pending[id];
+    if (!p) return;
+    delete pending[id];
+    try {
+      var raw = atob(base64 || "");
+      var bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      var type = mime || "application/octet-stream";
+      var response = String(p.responseType || "").toLowerCase() === "arraybuffer"
+        ? bytes.buffer
+        : new Blob([bytes], { type: type });
+      if (p.onload) p.onload({
+        status: Number(status),
+        response: response,
+        responseText: "",
+        responseHeaders: headers || "",
+        finalUrl: p.url
+      });
+    } catch (e) {
+      log("error", "binary onload failed: " + e);
+      if (p.onerror) p.onerror({ error: String(e) });
+    }
+  };
+
   window.__yzjXhrFail = function (id, message) {
     var p = pending[id];
     if (!p) return;
@@ -79,13 +104,17 @@
     var headers = opts.headers || {};
     try {
       var n = native();
-      if (!n || !n.xhr) throw new Error("native bridge missing");
-      n.xhr(id,
-        String(opts.method || "GET"),
-        String(opts.url || ""),
-        JSON.stringify(headers),
-        opts.data === undefined || opts.data === null ? null : String(opts.data),
-        Number(opts.timeout || 30000));
+      var responseType = String(opts.responseType || "").toLowerCase();
+      var binary = responseType === "blob" || responseType === "arraybuffer";
+      if (!n || (binary ? !n.xhrBinary : !n.xhr)) {
+        throw new Error(binary ? "native binary bridge missing" : "native bridge missing");
+      }
+      var method = String(opts.method || "GET");
+      var url = String(opts.url || "");
+      var data = opts.data === undefined || opts.data === null ? null : String(opts.data);
+      var timeout = Number(opts.timeout || 30000);
+      if (binary) n.xhrBinary(id, method, url, JSON.stringify(headers), data, timeout);
+      else n.xhr(id, method, url, JSON.stringify(headers), data, timeout);
     } catch (e) {
       setTimeout(function () { window.__yzjXhrFail(id, String(e)); }, 0);
     }

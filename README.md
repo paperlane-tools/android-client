@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| 版本 | v1.0.0（正式签名版） |
+| 版本 | v1.0.1（正式签名版） |
 | 形态 | Android App（Kotlin + WebView） |
-| 内置脚本 | quiz-helper v1.6.6 / materials-helper v1.3.1 |
-| 安装包 | [Releases](https://github.com/paperlane-tools/android-client/releases)（当前 `v1.0.0` 正式签名 APK） |
+| 内置脚本 | quiz-helper v1.6.7 / materials-helper v1.3.1 |
+| 安装包 | [Releases](https://github.com/paperlane-tools/android-client/releases)（当前 `v1.0.1` 正式签名 APK） |
 
 > **适用平台：易智教云课堂（`csgmooc.com`，含其移动端页面）**
 > 内置的两个脚本分别对应该平台的「刷题」和「资料」；其他平台的页面不会生效。
@@ -20,7 +20,7 @@
 WebView 里，用 Android 多进程 + `WebView.setDataDirectorySuffix` 做账号隔离，
 用原生 HTTP 桥接解决 AI 接口的 CORS 问题。
 
-## 当前能力（v1.0.0）
+## 当前能力（v1.0.1）
 
 - 默认 2 个实例，主界面可添加到 6 个；实例 1~6 分别运行在
   `:acct0` 到 `:acct5` 六个独立进程。
@@ -48,7 +48,7 @@ WebView 里，用 Android 多进程 + `WebView.setDataDirectorySuffix` 做账号
   账号进程已停止时，主进程会写入待重置标记；下次进入该实例会先清 WebView
   存储和 Cookie，再加载登录页。
 - 进入账号后自动注入：
-  - `quiz/csgmooc-helper.user.js`（自动作答助手 v1.6.6）
+  - `quiz/csgmooc-helper.user.js`（自动作答助手 v1.6.7）
   - `materials/userscript/csgmooc-materials.user.js`（资料助手 v1.3.1）
 - 兼容层补齐了 `GM_getValue / GM_setValue / GM_setClipboard / GM_xmlhttpRequest`。
 - `GM_xmlhttpRequest` 走原生 `HttpURLConnection`，不受浏览器 CORS 限制，AI 请求可直接发。
@@ -91,7 +91,7 @@ E:\yzj-js\android-client\app\build\outputs\apk\debug\app-debug.apk
 正式版下载：
 
 ```
-https://github.com/paperlane-tools/android-client/releases/tag/v1.0.0
+https://github.com/paperlane-tools/android-client/releases/tag/v1.0.1
 ```
 
 一键构建并安装到 MuMu：
@@ -183,6 +183,10 @@ adb -s 127.0.0.1:16384 push work\session_storage.json /sdcard/Android/data/com.y
 > v1.0.0 正式版：题库改为全实例共享，文件锁保证并发写入不会互相覆盖；
 > “手动合并题库文件”支持预览后落库；题库导出接入系统另存为；内置刷题脚本
 > 更新到 v1.6.6。安装包使用独立 release keystore 签名，不再使用 debug 签名。
+>
+> v1.0.1 修复 Android 图片下载：原生桥新增二进制响应通道，`responseType=blob`
+> 不再被当作 UTF-8 文本；图片请求会带 WebView Cookie 与 Referer。页面 fetch
+> 失败时，站点接口自动改走原生通道；内置刷题脚本同步到 v1.6.7。
 
 ### 逆向核对结果
 

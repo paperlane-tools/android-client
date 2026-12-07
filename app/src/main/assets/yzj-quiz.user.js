@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         易智教云课堂 · 自动作答助手
 // @namespace    yzj-js
-// @version      1.6.6
+// @version      1.6.7
 // @description  在已登录的 csgmooc 页面上，一键把整套题交给 AI 判题并自动填入答案（支持文字/图片题、数学公式识别、单选/多选/判断/填空/连线，支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则）
 // @author       yzj-js
 // @match        https://www.csgmooc.com/*
@@ -17,7 +17,7 @@
 (function () {
   "use strict";
 
-const YZJ_VERSION = "1.6.6";
+const YZJ_VERSION = "1.6.7";
 
   // ------------------------------------------------ v1.4.0：题型与跳过规则
   /** 站点题型编号（取自站点自己的模板与 stud_add_test.min.js） */
@@ -673,6 +673,10 @@ const YZJ_VERSION = "1.6.6";
         method: "GET", url, responseType: "blob", timeout: Math.max(20000, CFG.timeoutSec * 1000),
         onload: done((res) => {
           if (res.status >= 200 && res.status < 400 && res.response instanceof Blob) {
+            if (res.response.type && !/^image\//i.test(res.response.type)) {
+              reject(new Error(`图片请求失败（内容类型 ${res.response.type}）`));
+              return;
+            }
             resolve(res.response);
           } else {
             reject(new Error(`图片请求失败（HTTP ${res.status || "?"}）`));
@@ -738,8 +742,27 @@ const YZJ_VERSION = "1.6.6";
       res = await fetch(CFG.apiCourse + path, { method, headers, body: payload, credentials: "include" });
       text = await res.text();
     } catch (e) {
-      logLine("error", `站点接口失败 ${method} ${path.slice(0, 70)} → ${e.message}`);
-      throw e;
+      // Android WebView 偶尔会因 CSP / 混合内容策略让页面 fetch 直接失败。
+      // GM 通道在同一账号进程里走原生 HTTP，可带上 WebView Cookie 和 authtoken。
+      try {
+        const fallback = await gmRequest({
+          method,
+          url: CFG.apiCourse + path,
+          headers,
+          data: payload,
+          timeout: Math.max(20000, CFG.timeoutSec * 1000),
+        });
+        res = { status: Number(fallback.status) || 0 };
+        text = String(fallback.responseText || "");
+        logLine("warn", `页面 fetch 失败，站点接口已改走原生通道：${method} ${path.slice(0, 70)}`);
+      } catch (fallbackError) {
+        logLine(
+          "error",
+          `站点接口失败 ${method} ${path.slice(0, 70)} → ${e.message}` +
+            `；原生通道：${fallbackError.message}`
+        );
+        throw fallbackError;
+      }
     }
     const ms = Math.round(performance.now() - t0);
     logLine("api", `${method} ${path.slice(0, 70)} → ${res.status} (${ms}ms, ${text.length}B)`);

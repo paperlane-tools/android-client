@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -45,7 +46,6 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -450,6 +450,17 @@ abstract class AccountActivity : Activity() {
             toast("剪贴板里没有文本")
             return
         }
+        applySessionText(text, "剪贴板内容不是有效的登录态 JSON")
+    }
+
+    private fun importSession() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+        }, REQ_IMPORT_SESSION)
+    }
+
+    private fun applySessionText(text: String, errorPrefix: String) {
         runCatching {
             val obj = JSONObject(text)
             if (obj.length() == 0) error("JSON 为空")
@@ -459,31 +470,11 @@ abstract class AccountActivity : Activity() {
                 "if(Object.prototype.hasOwnProperty.call(d,k)){" +
                 "sessionStorage.setItem(k,String(d[k]));n++;}}return n;})()"
             webView?.evaluateJavascript(js) { webView?.loadUrl(TASK_URL) }
-        }.onFailure { toast("剪贴板内容不是有效的登录态 JSON") }
-    }
-
-    private fun importSession() {
-        val file = File(getExternalFilesDir(null), "session_storage.json")
-        if (!file.isFile) {
-            AlertDialog.Builder(this)
-                .setTitle("没有找到登录态文件")
-                .setMessage("请先执行：\nadb push session_storage.json \"${file.absolutePath}\"")
-                .setPositiveButton("确定", null)
-                .show()
-            return
-        }
-        runCatching {
-            val obj = JSONObject(file.readText())
-            if (obj.length() == 0) error("JSON 为空")
-            obj.put("savedAt", System.currentTimeMillis())
-            SecureStore.putJson(this, SecureStore.sessionName(accountSlot), obj)
-            val js = "(function(){var d=$obj;var n=0;for(var k in d){" +
-                "if(Object.prototype.hasOwnProperty.call(d,k)){" +
-                "sessionStorage.setItem(k,String(d[k]));n++;}}return n;})()"
-            webView?.evaluateJavascript(js) { webView?.loadUrl(TASK_URL) }
         }.onFailure {
             AlertDialog.Builder(this).setTitle("导入失败")
-                .setMessage(it.message).setPositiveButton("确定", null).show()
+                .setMessage("$errorPrefix\n${it.message}")
+                .setPositiveButton("确定", null)
+                .show()
         }
     }
 
@@ -575,20 +566,51 @@ abstract class AccountActivity : Activity() {
 
     private fun selfTest() {
         val view = webView ?: return
-        val js = "(function(){var slot=window.__YZJ_SLOT;var probe='slot'+slot;" +
-            "var out={slot:slot,prevSession:sessionStorage.getItem('yzj_probe')," +
-            "prevLocal:localStorage.getItem('yzj_probe')," +
-            "bank:Object.keys(GM_getValue('answerBank',{})||{}).length};" +
-            "sessionStorage.setItem('yzj_probe',probe);localStorage.setItem('yzj_probe',probe);" +
-            "out.session=sessionStorage.getItem('yzj_probe');out.local=localStorage.getItem('yzj_probe');" +
-            "YzjNative.log('probe',JSON.stringify(out));" +
-            "try{GM_xmlhttpRequest({method:'GET',url:'https://api.deepseek.com/models',timeout:15000," +
-            "onload:function(r){out.xhr=r.status;YzjNative.log('probe',JSON.stringify(out));" +
-            "YzjNative.status('自检 '+JSON.stringify(out));}," +
-            "onerror:function(e){out.xhr='ERR '+e.error;YzjNative.log('probe',JSON.stringify(out));" +
-            "YzjNative.status('自检 '+JSON.stringify(out));}});}" +
-            "catch(e){out.xhr='EX '+e;YzjNative.log('probe',JSON.stringify(out));" +
-            "YzjNative.status('自检 '+JSON.stringify(out));}})()"
+        val js = """
+            (function(){
+              var slot=window.__YZJ_SLOT;
+              var probe='slot'+slot;
+              var out={
+                slot:slot,
+                prevSession:sessionStorage.getItem('yzj_probe'),
+                prevLocal:localStorage.getItem('yzj_probe'),
+                bank:Object.keys(GM_getValue('answerBank',{})||{}).length
+              };
+              var pending=2;
+              function done(key,value){
+                out[key]=value;
+                pending-=1;
+                if(pending===0){
+                  YzjNative.log('probe',JSON.stringify(out));
+                  YzjNative.status('自检 '+JSON.stringify(out));
+                }
+              }
+              sessionStorage.setItem('yzj_probe',probe);
+              localStorage.setItem('yzj_probe',probe);
+              out.session=sessionStorage.getItem('yzj_probe');
+              out.local=localStorage.getItem('yzj_probe');
+              try{
+                GM_xmlhttpRequest({
+                  method:'GET',url:'https://api.deepseek.com/models',timeout:15000,
+                  onload:function(r){done('xhr',r.status);},
+                  onerror:function(e){done('xhr','ERR '+e.error);}
+                });
+              }catch(e){done('xhr','EX '+e);}
+              try{
+                GM_xmlhttpRequest({
+                  method:'GET',
+                  url:'https://www.csgmooc.com/favicon.ico',
+                  responseType:'blob',
+                  timeout:15000,
+                  onload:function(r){
+                    var b=r.response;
+                    done('image',(r.status||'?')+' '+(b&&b.type||'no-blob')+' '+(b?b.size:0)+'B');
+                  },
+                  onerror:function(e){done('image','ERR '+e.error);}
+                });
+              }catch(e){done('image','EX '+e);}
+            })()
+        """.trimIndent()
         view.evaluateJavascript(js, null)
     }
 
@@ -904,6 +926,23 @@ abstract class AccountActivity : Activity() {
         setLogMode(intent?.getBooleanExtra("log_mode", false) == true)
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_IMPORT_SESSION || resultCode != RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        runCatching {
+            contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                ?: error("打不开文件")
+        }.onSuccess {
+            applySessionText(it, "文件不是有效的登录态 JSON")
+        }.onFailure {
+            AlertDialog.Builder(this).setTitle("导入失败")
+                .setMessage(it.message)
+                .setPositiveButton("确定", null)
+                .show()
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         val view = webView
@@ -974,6 +1013,7 @@ abstract class AccountActivity : Activity() {
         private const val MATERIAL_URL = "https://www.csgmooc.com/spoc/html/stud_material.html"
         private const val LOGIN_URL = "https://www.csgmooc.com/uniplatform/#/school"
         private const val WHITE_BLANK = "https://www.csgmooc.com/spoc/html/white_blank.html"
+        private const val REQ_IMPORT_SESSION = 4201
         private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
     }
