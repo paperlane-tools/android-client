@@ -75,8 +75,10 @@ abstract class AccountActivity : Activity() {
     private var receiverRegistered = false
     private var vaultRestoreTried = false
     private var qrBridgeAt = 0L
+    private var qrBridgeSource = ""
     private var resetInProgress = false
     private var protectedPageUrl = TASK_URL
+    private var protectedRecoveryAttempts = 0
 
     private val controlReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -230,7 +232,7 @@ abstract class AccountActivity : Activity() {
                 }
                 if (url != null && url.startsWith("https://www.csgmooc.com/")) {
                     injectScripts()
-                    restoreVaultSessionIfNeeded()
+                    verifyProtectedPageSession(v, url)
                 }
                 v.postDelayed({ capturePreview(); captureStatus() }, 1500)
             }
@@ -355,6 +357,8 @@ abstract class AccountActivity : Activity() {
     private fun captureStatus() {
         if (resetInProgress) return
         val view = webView ?: return
+        val currentUrl = view.url
+        if (currentUrl.isNullOrBlank() || currentUrl == "about:blank") return
         val js = "(function(){var o={};for(var i=0;i<sessionStorage.length;i++){" +
             "var k=sessionStorage.key(i);o[k]=sessionStorage.getItem(k);}" +
             "return JSON.stringify({values:o," +
@@ -366,10 +370,7 @@ abstract class AccountActivity : Activity() {
                 val result = JSONObject(unquote(value))
                 val values = result.optJSONObject("values") ?: JSONObject()
                 val token = values.optString("reslibAuthtoken")
-                if (token.isNotEmpty()) {
-                    values.put("savedAt", System.currentTimeMillis())
-                    SecureStore.putJson(this, SecureStore.sessionName(accountSlot), values)
-                }
+                if (token.isNotEmpty() && qrBridgeAt == 0L) saveVaultSession(values)
                 val statusJson = JSONObject().apply {
                     put("slot", accountSlot)
                     put("alive", true)
@@ -387,23 +388,224 @@ abstract class AccountActivity : Activity() {
         }
     }
 
-    private fun restoreVaultSessionIfNeeded() {
-        if (vaultRestoreTried) return
+    private fun sessionStateJs(): String =
+        "(function(){var g=function(k){return sessionStorage.getItem(k)||''};" +
+            "return JSON.stringify({token:g('reslibAuthtoken')," +
+            "userInfo:g('userInfo'),stuInfo:g('stuInfo'),schoolNum:g('schoolNum')," +
+            "stuId:g('stuId'),userId:g('userId')," +
+            "globalSchool:g('GLOBAL_PROJECT_NAME')||g('GLOBAL_SCHOOL_NUMBER')});})()"
+
+    private fun pageSessionComplete(state: JSONObject?): Boolean {
+        if (state == null) return false
+        val account = state.optString("stuId").ifEmpty { state.optString("userId") }
+        val school = state.optString("schoolNum").ifEmpty { state.optString("globalSchool") }
+        val profile = state.optString("userInfo").ifEmpty { state.optString("stuInfo") }
+        return state.optString("token").isNotEmpty() &&
+            profile.isNotEmpty() &&
+            school.isNotEmpty() &&
+            account.isNotEmpty()
+    }
+
+    private fun normalizeSession(session: JSONObject): JSONObject {
+        val profileText = session.optString("userInfo")
+            .ifEmpty { session.optString("stuInfo") }
+        val userInfo = runCatching {
+            JSONObject(profileText)
+        }.getOrNull() ?: JSONObject()
+        fun first(vararg keys: String): String =
+            keys.firstNotNullOfOrNull { key ->
+                val value = when {
+                    session.has(key) -> session.optString(key)
+                    userInfo.has(key) -> userInfo.optString(key)
+                    else -> ""
+                }
+                value.takeIf { it.isNotEmpty() && it != "null" && it != "undefined" }
+            }.orEmpty()
+
+        val token = first("reslibAuthtoken", "authtoken")
+        if (token.isNotEmpty()) session.put("reslibAuthtoken", token)
+        val schoolNum = first("schoolNum", "GLOBAL_PROJECT_NAME")
+        if (schoolNum.isNotEmpty()) session.put("schoolNum", schoolNum)
+        val schoolName = first("schoolName", "GLOBAL_SCHOOL_NAME")
+        if (schoolName.isNotEmpty()) session.put("schoolName", schoolName)
+        val encryptedSchool = first("GLOBAL_SCHOOL_NUMBER", "encryptSchool")
+        if (encryptedSchool.isNotEmpty()) session.put("GLOBAL_SCHOOL_NUMBER", encryptedSchool)
+        if (schoolNum.isNotEmpty()) session.put("GLOBAL_PROJECT_NAME", schoolNum)
+        if (schoolName.isNotEmpty()) session.put("GLOBAL_SCHOOL_NAME", schoolName)
+        val userId = first("userId")
+        if (userId.isNotEmpty()) session.put("userId", userId)
+        val stuId = first("stuId")
+        if (stuId.isNotEmpty()) session.put("stuId", stuId)
+        val name = first("login_name", "name")
+        if (name.isNotEmpty()) session.put("login_name", name)
+        val number = first("login_number", "userAccount", "number")
+        if (number.isNotEmpty()) {
+            session.put("login_number", number)
+            session.put("userAccount", number)
+        }
+        val userType = first("userType", "type")
+        if (userType.isNotEmpty()) session.put("userType", userType)
+        if (!session.has("authType") && session.optString("yzjAuthType").isNotEmpty()) {
+            session.put("authType", session.optInt("yzjAuthType", 0))
+        }
+        if (session.optString("userInfo").isEmpty() && userInfo.length() > 0) {
+            session.put("userInfo", userInfo.toString())
+        }
+        if (!session.has("stuInfo") && userInfo.length() > 0) {
+            session.put("stuInfo", userInfo.toString())
+        }
+        return session
+    }
+
+    private fun storedSessionComplete(session: JSONObject): Boolean {
+        val normalized = normalizeSession(session)
+        val profile = normalized.optString("userInfo")
+            .ifEmpty { normalized.optString("stuInfo") }
+        val school = normalized.optString("schoolNum")
+            .ifEmpty { normalized.optString("GLOBAL_PROJECT_NAME") }
+        val account = normalized.optString("stuId")
+            .ifEmpty { normalized.optString("userId") }
+        return normalized.optString("reslibAuthtoken").isNotEmpty() &&
+            profile.isNotEmpty() &&
+            school.isNotEmpty() &&
+            account.isNotEmpty()
+    }
+
+    private fun sessionShape(session: JSONObject, prefix: String) {
+        Log.i(TAG, "$prefix token=${session.optString("reslibAuthtoken").isNotEmpty()} " +
+            "userInfo=${session.optString("userInfo").isNotEmpty()} " +
+            "stuInfo=${session.optString("stuInfo").isNotEmpty()} " +
+            "schoolNum=${session.optString("schoolNum").isNotEmpty()} " +
+            "stuId=${session.optString("stuId").isNotEmpty()} " +
+            "userId=${session.optString("userId").isNotEmpty()} " +
+            "gid=${session.optString("indexpage:gid").isNotEmpty()}")
+    }
+
+    private fun saveVaultSession(session: JSONObject) {
+        val normalized = normalizeSession(session)
+        val token = normalized.optString("reslibAuthtoken")
+        val profile = normalized.optString("userInfo")
+            .ifEmpty { normalized.optString("stuInfo") }
+        val school = normalized.optString("schoolNum")
+            .ifEmpty { normalized.optString("GLOBAL_PROJECT_NAME") }
+        val account = normalized.optString("stuId")
+            .ifEmpty { normalized.optString("userId") }
+        if (token.isEmpty() || profile.isEmpty() ||
+            school.isEmpty() || account.isEmpty()
+        ) {
+            Log.i(TAG, "skip incomplete vault save slot$accountSlot")
+            return
+        }
+        val existing = SecureStore.getJson(this, SecureStore.sessionName(accountSlot))
+        val existingAccount = existing?.optString("stuId").orEmpty()
+            .ifEmpty { existing?.optString("userId").orEmpty() }
+        val merged = if (existing != null &&
+            (existingAccount.isEmpty() || existingAccount == account)
+        ) {
+            JSONObject(existing.toString())
+        } else {
+            JSONObject()
+        }
+        val keys = normalized.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            merged.put(key, normalized.get(key))
+        }
+        merged.put("savedAt", System.currentTimeMillis())
+        SecureStore.putJson(this, SecureStore.sessionName(accountSlot), merged)
+        sessionShape(merged, "vault saved slot$accountSlot:")
+    }
+
+    private fun persistCurrentSession(after: (() -> Unit)? = null) {
         val view = webView ?: return
-        view.evaluateJavascript("sessionStorage.getItem('reslibAuthtoken')") { value ->
-            if (value != null && value != "null" && value != "\"\"") return@evaluateJavascript
-            vaultRestoreTried = true
-            val session = SecureStore.getJson(this, SecureStore.sessionName(accountSlot)) ?: return@evaluateJavascript
-            val token = session.optString("reslibAuthtoken")
-            if (token.isNotEmpty() && session.optString("userInfo").isEmpty()) {
-                view.loadUrl(ssoUrl(token, session.optInt("authType", 0)))
+        val js = "(function(){var o={};for(var i=0;i<sessionStorage.length;i++){" +
+            "var k=sessionStorage.key(i);o[k]=sessionStorage.getItem(k);}" +
+            "return JSON.stringify(o);})()"
+        view.evaluateJavascript(js) { value ->
+            val session = runCatching { JSONObject(unquote(value)) }.getOrNull()
+            if (session != null && session.length() > 0) saveVaultSession(session)
+            after?.invoke()
+        }
+    }
+
+    private fun verifyProtectedPageSession(view: WebView, url: String) {
+        view.evaluateJavascript(sessionStateJs()) { value ->
+            val state = runCatching { JSONObject(unquote(value)) }.getOrNull()
+            val complete = pageSessionComplete(state)
+            val loginPage = isLoginUrl(url)
+            val protectedPage = isProtectedPage(url)
+            Log.i(TAG, "page session slot$accountSlot href=${safePage(url)} " +
+                "login=$loginPage protected=$protectedPage complete=$complete " +
+                "attempt=$protectedRecoveryAttempts")
+            if (!loginPage && !protectedPage) return@evaluateJavascript
+            if (complete && !loginPage) {
+                protectedRecoveryAttempts = 0
+                vaultRestoreTried = false
                 return@evaluateJavascript
             }
-            val js = "(function(){var d=$session;for(var k in d){" +
-                "if(Object.prototype.hasOwnProperty.call(d,k)){" +
-                "sessionStorage.setItem(k,String(d[k]));}}return true;})()"
-            view.evaluateJavascript(js) { view.loadUrl(protectedPageUrl) }
+            if (protectedRecoveryAttempts >= 1 || vaultRestoreTried) {
+                status?.text = "实例 ${accountSlot + 1}：登录态恢复失败，请扫码登录"
+                appendLog("warn", "任务/资料页登录态恢复失败，已停止自动重试")
+                return@evaluateJavascript
+            }
+            protectedRecoveryAttempts += 1
+            restoreVaultSession(view, if (loginPage) "站点跳转到登录页" else "页面缺少完整登录态")
         }
+    }
+
+    private fun isProtectedPage(url: String): Boolean =
+        url.contains("/spoc/html/stud_task.html") ||
+            url.contains("/spoc/html/stud_material.html")
+
+    private fun isLoginUrl(url: String): Boolean =
+        url.contains("loginOut", ignoreCase = true) ||
+            url.contains("login-error", ignoreCase = true) ||
+            url.contains("/uniplatform/#/school")
+
+    private fun restoreVaultSession(view: WebView, reason: String) {
+        vaultRestoreTried = true
+        val session = SecureStore.getJson(this, SecureStore.sessionName(accountSlot))
+        if (session == null) {
+            status?.text = "实例 ${accountSlot + 1}：没有可恢复的登录态，请扫码登录"
+            appendLog("warn", "$reason；Keystore 中没有登录态")
+            return
+        }
+        val normalized = normalizeSession(session)
+        val token = normalized.optString("reslibAuthtoken")
+        sessionShape(normalized, "vault slot$accountSlot:")
+        appendLog("warn", "$reason，尝试恢复一次登录态")
+        if (storedSessionComplete(normalized)) {
+            appendLog("warn", "用 Keystore 完整会话恢复当前任务/资料页")
+            val js = "(function(){var d=$normalized;var n=0;for(var k in d){" +
+                "if(Object.prototype.hasOwnProperty.call(d,k)){" +
+                "sessionStorage.setItem(k,String(d[k]));n++;}}return n;})()"
+            view.evaluateJavascript(js) { view.loadUrl(protectedPageUrl) }
+            return
+        }
+        if (token.isNotEmpty()) {
+            status?.text = "实例 ${accountSlot + 1}：正在检查保存的登录态…"
+            Thread {
+                val result = SessionKeeper.probe(normalized)
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    if (result == 401 || result == 203) {
+                        SecureStore.remove(this, SecureStore.sessionName(accountSlot))
+                        status?.text = "实例 ${accountSlot + 1}：登录已过期，请重新扫码"
+                        appendLog("warn", "Keystore 登录态已过期（$result）")
+                        return@runOnUiThread
+                    }
+                    appendLog("warn", "通过 SSO 刷新会话字段后再返回任务/资料页")
+                    val startedAt = System.currentTimeMillis()
+                    qrBridgeAt = startedAt
+                    qrBridgeSource = "restore"
+                    view.loadUrl(ssoUrl(token, normalized.optInt("authType", 0)))
+                    waitForQrBridge(startedAt, 0)
+                }
+            }.start()
+            return
+        }
+        status?.text = "实例 ${accountSlot + 1}：保存的登录态不完整，请扫码登录"
+        appendLog("warn", "Keystore 登录态缺少 reslibAuthtoken")
     }
 
     fun evaluateSessionScript(js: String) {
@@ -414,30 +616,54 @@ abstract class AccountActivity : Activity() {
     fun completeQrLogin(token: String, authType: Int = 0) {
         val startedAt = System.currentTimeMillis()
         qrBridgeAt = startedAt
+        qrBridgeSource = "qr"
         appendLog("info", "扫码确认成功，正在通过 SSO 桥接页完成登录")
-        webView?.loadUrl(ssoUrl(token, authType))
-        waitForQrBridge(startedAt, 0)
+        webView?.evaluateJavascript(
+            "sessionStorage.setItem('yzjAuthType','${if (authType == 1) 1 else 0}')"
+        ) {
+            webView?.loadUrl(ssoUrl(token, authType))
+            waitForQrBridge(startedAt, 0)
+        }
     }
 
     private fun waitForQrBridge(startedAt: Long, attempt: Int) {
         if (qrBridgeAt != startedAt || isFinishing) return
         val view = webView ?: return
-        view.evaluateJavascript(
-            "JSON.stringify({token:!!sessionStorage.getItem('reslibAuthtoken')," +
-                "userInfo:!!sessionStorage.getItem('userInfo')})"
-        ) { value ->
-            val ready = value != null && value.contains("\"token\":true") &&
-                value.contains("\"userInfo\":true")
+        view.evaluateJavascript(sessionStateJs()) { value ->
+            val state = runCatching { JSONObject(unquote(value)) }.getOrNull()
+            val ready = state != null &&
+                state.optString("token").isNotEmpty() &&
+                (state.optString("userInfo").isNotEmpty() ||
+                    state.optString("stuInfo").isNotEmpty()) &&
+                state.optString("schoolNum").isNotEmpty() &&
+                (state.optString("stuId").isNotEmpty() ||
+                    state.optString("userId").isNotEmpty())
             if (ready) {
                 qrBridgeAt = 0L
+                qrBridgeSource = ""
                 vaultRestoreTried = false
+                protectedRecoveryAttempts = 0
                 appendLog("info", "扫码桥接完成，返回 ${safePage(protectedPageUrl)}")
-                view.loadUrl(protectedPageUrl)
+                persistCurrentSession { view.loadUrl(protectedPageUrl) }
                 return@evaluateJavascript
             }
-            if (attempt >= 25) {
-                status?.text = "实例 ${accountSlot + 1}：扫码后未拿到完整用户信息"
-                toast("扫码桥接未完成，请重新扫码；课堂/资源库模式要选对")
+            val maxAttempts = if (qrBridgeSource == "restore") 12 else 25
+            if (attempt >= maxAttempts) {
+                qrBridgeAt = 0L
+                val restoring = qrBridgeSource == "restore"
+                qrBridgeSource = ""
+                if (restoring) {
+                    SecureStore.remove(this, SecureStore.sessionName(accountSlot))
+                }
+                status?.text = if (restoring)
+                    "实例 ${accountSlot + 1}：登录已过期，请重新扫码"
+                else
+                    "实例 ${accountSlot + 1}：扫码后未拿到完整用户信息"
+                toast(if (restoring)
+                    "保存的登录态已失效，请重新扫码登录"
+                else
+                    "扫码桥接未完成，请重新扫码；课堂/资源库模式要选对"
+                )
                 return@evaluateJavascript
             }
             uiHandler.postDelayed({ waitForQrBridge(startedAt, attempt + 1) }, 1000)
@@ -486,7 +712,7 @@ abstract class AccountActivity : Activity() {
             val obj = JSONObject(text)
             if (obj.length() == 0) error("JSON 为空")
             obj.put("savedAt", System.currentTimeMillis())
-            SecureStore.putJson(this, SecureStore.sessionName(accountSlot), obj)
+            saveVaultSession(obj)
             val js = "(function(){var d=$obj;var n=0;for(var k in d){" +
                 "if(Object.prototype.hasOwnProperty.call(d,k)){" +
                 "sessionStorage.setItem(k,String(d[k]));n++;}}return n;})()"
@@ -552,7 +778,23 @@ abstract class AccountActivity : Activity() {
     private fun openProtectedPage(url: String) {
         protectedPageUrl = url
         vaultRestoreTried = false
-        webView?.loadUrl(url)
+        protectedRecoveryAttempts = 0
+        val view = webView ?: return
+        view.evaluateJavascript(sessionStateJs()) { value ->
+            val state = runCatching { JSONObject(unquote(value)) }.getOrNull()
+            val complete = pageSessionComplete(state)
+            val hasSchool = state?.optString("schoolNum").orEmpty().isNotEmpty() ||
+                state?.optString("globalSchool").orEmpty().isNotEmpty()
+            val hasAccount = state?.optString("stuId").orEmpty().isNotEmpty() ||
+                state?.optString("userId").orEmpty().isNotEmpty()
+            Log.i(TAG, "shortcut session slot$accountSlot target=${safePage(url)} " +
+                "token=${state?.optString("token").orEmpty().isNotEmpty()} " +
+                "userInfo=${state?.optString("userInfo").orEmpty().isNotEmpty()} " +
+                "stuInfo=${state?.optString("stuInfo").orEmpty().isNotEmpty()} " +
+                "school=$hasSchool account=$hasAccount complete=$complete")
+            if (complete) persistCurrentSession { view.loadUrl(url) }
+            else restoreVaultSession(view, "快捷跳转前登录态不完整")
+        }
     }
 
     private fun preparePendingReset() {

@@ -208,13 +208,6 @@ class QrLogin(
         if (token.isEmpty()) error("登录响应缺少 authtoken")
         val stu = data.optJSONObject("teaStuBase") ?: JSONObject()
         val userName = stu.optString("username").ifEmpty { stu.optString("name") }
-        val session = JSONObject().apply {
-            put("reslibAuthtoken", token)
-            put("savedAt", System.currentTimeMillis())
-            put("authType", authType)
-            if (userName.isNotEmpty()) put("login_name", userName)
-        }
-        SecureStore.putJson(activity, SecureStore.sessionName(slot), session)
         main.post {
             dialog?.takeIf { it.isShowing }?.dismiss()
             activity.completeQrLogin(token, authType)

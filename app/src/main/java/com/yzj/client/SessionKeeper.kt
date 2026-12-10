@@ -80,31 +80,6 @@ class SessionKeeper : Service() {
         stopSelf()
     }
 
-    private fun touch(session: JSONObject, token: String): Int {
-        return runCatching {
-            val stu = session.optString("stuId")
-            val gid = session.optString("indexpage:gid")
-            val url = "https://www.csgmooc.com/uni-gateway/jxapi2/student/task/getteachtask" +
-                "?stuid=${enc(stu)}&gid=${enc(gid)}"
-            val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 20000
-            conn.readTimeout = 20000
-            conn.setRequestProperty("authtoken", token)
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            conn.setRequestProperty("User-Agent", UA)
-            val httpCode = conn.responseCode
-            if (httpCode == 401 || httpCode == 203) return httpCode
-            val stream = if (httpCode >= 400) conn.errorStream else conn.inputStream
-            val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
-                ?: return httpCode
-            val json = JSONObject(text)
-            val code = json.optString("errcode", json.optString("errCode", "0"))
-            if (code == "200") 200
-            else if (code == "401" || code == "203") code.toInt()
-            else httpCode
-        }.getOrDefault(-1)
-    }
-
     private fun notify(text: String) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, notification(text))
@@ -156,6 +131,38 @@ class SessionKeeper : Service() {
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
         @Volatile var isRunning = false
             private set
+
+        private fun touch(session: JSONObject, token: String): Int {
+            return runCatching {
+                val stu = session.optString("stuId")
+                val gid = session.optString("indexpage:gid")
+                val url = "https://www.csgmooc.com/uni-gateway/jxapi2/student/task/getteachtask" +
+                    "?stuid=${enc(stu)}&gid=${enc(gid)}"
+                val conn = URL(url).openConnection() as HttpURLConnection
+                conn.connectTimeout = 20000
+                conn.readTimeout = 20000
+                conn.setRequestProperty("authtoken", token)
+                conn.setRequestProperty("Accept-Encoding", "identity")
+                conn.setRequestProperty("User-Agent", UA)
+                val httpCode = conn.responseCode
+                if (httpCode == 401 || httpCode == 203) return httpCode
+                val stream = if (httpCode >= 400) conn.errorStream else conn.inputStream
+                val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                    ?: return httpCode
+                val json = JSONObject(text)
+                val code = json.optString("errcode", json.optString("errCode", "0"))
+                if (code == "200") 200
+                else if (code == "401" || code == "203") code.toInt()
+                else httpCode
+            }.getOrDefault(-1)
+        }
+
+        /** Read-only token check used before repairing a lost WebView session. */
+        fun probe(session: JSONObject): Int {
+            val token = session.optString("reslibAuthtoken")
+            if (token.isEmpty()) return 401
+            return touch(session, token)
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, SessionKeeper::class.java)
