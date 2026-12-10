@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         易智教云课堂 · 自动作答助手
 // @namespace    yzj-js
-// @version      1.6.8
+// @version      1.6.9
 // @description  在已登录的 csgmooc 页面上，一键把整套题交给 AI 判题并自动填入答案（支持文字/图片题、数学公式识别、单选/多选/判断/填空/连线/问答，支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则）
 // @author       yzj-js
 // @match        https://www.csgmooc.com/*
@@ -17,7 +17,7 @@
 (function () {
   "use strict";
 
-const YZJ_VERSION = "1.6.8";
+const YZJ_VERSION = "1.6.9";
 
   // ------------------------------------------------ v1.4.0：题型与跳过规则
   /** 站点题型编号（取自站点自己的模板与 stud_add_test.min.js） */
@@ -1364,7 +1364,7 @@ const YZJ_VERSION = "1.6.8";
         <div class="yzj-check-row"><label class="yzj-check"><input id="yzj-usebank" type="checkbox" ${CFG.useBank ? "checked" : ""}><span>优先查题库</span></label>${info("做过的题（或同一个班同一份卷子）会存进本地题库。命中就直接作答，不再调用 AI——又快又省。\n文字版按「题干+选项」匹配（换班级、换账号都能命中）；图片版按「图片哈希+题号」匹配。")}</div>
         <div class="yzj-check-row"><label class="yzj-check"><input id="yzj-banklearn" type="checkbox" ${CFG.bankLearn ? "checked" : ""}><span>交卷后自动学习</span></label>${info("交卷出成绩后，把「官方判定答对」的题写进题库；判错的从题库剔除（防止题库被污染）。")}</div>
       </div>
-      <div class="yzj-tip">当前题库：<span id="yzj-bankstat">${bankStats().total}</span> 条</div>
+      <div class="yzj-tip">当前题库：<span id="yzj-bankstat">读取中…</span> 条</div>
 
 
       <div class="yzj-sec">无人值守</div>
@@ -1391,6 +1391,14 @@ const YZJ_VERSION = "1.6.8";
     </div>`;
     document.body.appendChild(mask);
     attachTooltips(mask);
+    bankStats().then((st) => {
+      const el = mask.querySelector("#yzj-bankstat");
+      if (el) el.textContent = String(st.total);
+    }).catch((e) => {
+      const el = mask.querySelector("#yzj-bankstat");
+      if (el) el.textContent = "读取失败";
+      logLine("error", "题库统计失败：" + e.message);
+    });
 
     // ------------------------------------------------ v1.6.1 分区跳转 + 上限回显
     // 设置项越加越多（手机上要滚两三屏），顶部放一排分区按钮，点哪去哪。
@@ -2549,7 +2557,7 @@ const YZJ_VERSION = "1.6.8";
       const keys = bankKeys(info, textOk ? qs[i] : null, idx, imageFp);
       keysByNo[idx] = keys;
       if (!CFG.useBank) continue;
-      const hit = bankLookup(keys, imageFp, idx);
+      const hit = await bankLookup(keys, imageFp, idx);
       if (!hit) continue;
       let norm = "";
       try {
@@ -2566,7 +2574,7 @@ const YZJ_VERSION = "1.6.8";
       sourceByNo[idx] = "bank";
     }
     const missIdx = questions.map((_, i) => i + 1).filter((n) => !byNo[n]);
-    if (textOk) bankNoteMany(keysByNo, qs, info);      // v1.4.4：先把题干记进题库便签
+    if (textOk) await bankNoteMany(keysByNo, qs, info);      // 先把题干记进题库便签
     let failedNos = [];
     let aiLastError = "";              // v1.4.9：把 AI 的真实错误提到块外，供"整套判不了"写理由
     if (missIdx.length) {
@@ -2732,7 +2740,7 @@ const YZJ_VERSION = "1.6.8";
     const keys = bankKeys(info, q, 1, null);
     keysByNo[1] = keys;
     if (CFG.useBank) {
-      const hit = bankLookup(keys, null, 1);
+      const hit = await bankLookup(keys, null, 1);
       if (hit && hit.a) { byNo[1] = String(hit.a); sourceByNo[1] = "bank"; }
     }
     if (!byNo[1]) {
@@ -2753,7 +2761,7 @@ const YZJ_VERSION = "1.6.8";
     }
     else byNo[1] = normalizeAnswer(q, byNo[1], 1);
     if (!byNo[1]) throw new SkipError("作答内容为空", "unjudgeable");
-    bankNoteMany(keysByNo, [q], info);                 // v1.4.4：题干记进题库便签
+    await bankNoteMany(keysByNo, [q], info);           // 题干记进题库便签
     say(`  作答：${q.desc.slice(0, 30)}…`);
     return {
       homework: true, questions: [q], byNo, answers: [{ no: 1, answer: byNo[1] }],
@@ -2956,7 +2964,14 @@ const YZJ_VERSION = "1.6.8";
   // ------------------------------------------------------------------ 题库（本地答案库）
   // 思路同市面上的刷题工具：先查本地题库，命中就直接作答（不再调 AI），交卷后按官方判定自学习。
   const BANK_KEY = "answerBank";
-  const BANK_MAX = 5000;
+  const NOTE_KEY = "bankNotes";
+  const BANK_DB_NAME = "yzj-bank-db";
+  const BANK_DB_VERSION = 1;
+  const BANK_ENTRY_STORE = "entries";
+  const BANK_NOTE_STORE = "notes";
+  const BANK_META_STORE = "meta";
+  let bankRepoPromise = null;
+  let bankStorageWarningShown = false;
 
   function normText(s) {
     return String(s || "")
@@ -2992,49 +3007,699 @@ const YZJ_VERSION = "1.6.8";
     return keys;
   }
 
-  const bankAll = () => GM_getValue(BANK_KEY, {}) || {};
+  function bankAliasMeta(key) {
+    const m = /^([idp])([0-9a-f]+)@(\d+)$/i.exec(String(key || ""));
+    if (!m) return { aliasType: String(key || "").slice(0, 1) || "key", imageHash: "", questionNo: null };
+    const kind = m[1].toLowerCase();
+    return {
+      aliasType: kind,
+      imageHash: kind === "i" || kind === "d" ? m[2].toLowerCase() : "",
+      questionNo: Number(m[3]) || null,
+    };
+  }
+
+  function bankLegacyEntry(key, value, note) {
+    const v = value && typeof value === "object" && !Array.isArray(value) ? value : { a: value };
+    const n = note && typeof note === "object" ? note : {};
+    const updatedAt = Number(v.updated_at || v.updatedAt || v.at || n.at || Date.now());
+    const createdAt = Number(v.created_at || v.createdAt || updatedAt);
+    const aliases = [String(key), ...(Array.isArray(v.aliases) ? v.aliases : [])]
+      .map(String).filter(Boolean);
+    const meta = bankAliasMeta(key);
+    const known = new Set([
+      "a", "answer", "ans", "value", "q", "question", "t", "type", "subj", "subject",
+      "cls", "class_name", "stu", "student_no", "who", "student_name", "src", "source",
+      "at", "created_at", "createdAt", "updated_at", "updatedAt", "aliases", "extra",
+    ]);
+    const extra = Object.assign({}, v.extra && typeof v.extra === "object" ? v.extra : {});
+    Object.keys(v).forEach((k) => { if (!known.has(k)) extra[k] = v[k]; });
+    const typeRaw = v.t !== undefined ? v.t : (v.type !== undefined ? v.type : n.t);
+    return {
+      key: String(key),
+      answer: String(v.a !== undefined ? v.a : (v.answer !== undefined ? v.answer : (v.ans !== undefined ? v.ans : (v.value !== undefined ? v.value : "")))),
+      question: String(v.q !== undefined ? v.q : (v.question !== undefined ? v.question : (n.q || ""))),
+      type: typeRaw === undefined || typeRaw === null || typeRaw === "" ? null : Number(typeRaw),
+      subject: String(v.subj !== undefined ? v.subj : (v.subject !== undefined ? v.subject : (n.subj || ""))),
+      class_name: String(v.cls !== undefined ? v.cls : (v.class_name !== undefined ? v.class_name : (n.cls || ""))),
+      student_no: String(v.stu !== undefined ? v.stu : (v.student_no !== undefined ? v.student_no : (n.stu || ""))),
+      student_name: String(v.who !== undefined ? v.who : (v.student_name !== undefined ? v.student_name : (n.who || ""))),
+      source: String(v.src !== undefined ? v.src : (v.source !== undefined ? v.source : "import")),
+      created_at: createdAt,
+      updated_at: updatedAt,
+      alias_type: meta.aliasType,
+      image_hash: meta.imageHash,
+      question_no: Number.isFinite(meta.questionNo) ? meta.questionNo : null,
+      aliases: [...new Set(aliases)],
+      extra,
+    };
+  }
+
+  function bankNormalizeEntry(entry) {
+    if (!entry) return null;
+    const key = String(entry.key || entry.k || "");
+    const answer = String(entry.answer !== undefined ? entry.answer : (entry.a !== undefined ? entry.a : ""));
+    if (!key || !answer) return null;
+    const updated = Number(entry.updated_at || entry.updatedAt || entry.at || Date.now());
+    return Object.assign(bankLegacyEntry(key, Object.assign({}, entry, { a: answer, at: updated }), {}), {
+      aliases: [...new Set([key, ...(Array.isArray(entry.aliases) ? entry.aliases.map(String) : [])])],
+    });
+  }
+
+  function bankEntriesFromInput(input, notesInput) {
+    const notes = notesInput && typeof notesInput === "object" && !Array.isArray(notesInput)
+      ? notesInput : {};
+    if (Array.isArray(input)) {
+      const out = [];
+      input.forEach((item, i) => {
+        if (Array.isArray(item)) {
+          if (item.length >= 2 && item[1] !== undefined) {
+            out.push(bankLegacyEntry(String(item[0] || `import:${i}`), { a: item[1] }));
+          }
+        } else if (item && typeof item === "object") {
+          const key = String(item.key || item.k || item.id || item.qid || `import:${i}`);
+          out.push(bankLegacyEntry(key, item, notes[key]));
+        } else if (item !== undefined && item !== null && String(item) !== "") {
+          out.push(bankLegacyEntry(`import:${i}`, { a: item }));
+        }
+      });
+      return out.filter((e) => e && e.answer);
+    }
+    if (!input || typeof input !== "object") return [];
+    for (const name of ["answerBank", "bank", "data", "entries", "items", "questions"]) {
+      if (Array.isArray(input[name])) return bankEntriesFromInput(input[name], input.bankNotes || notesInput);
+      if (input[name] && typeof input[name] === "object") {
+        return bankEntriesFromInput(input[name], input.bankNotes || input.notes || notesInput);
+      }
+    }
+    const rootNotes = input.bankNotes || input.bank_notes || input.notes || notesInput || {};
+    return Object.keys(input)
+      .filter((key) => !key.startsWith("__") && ![
+        "schema", "slot", "exportedAt", "count", "latestAt", "account", "stuId", "version",
+        "app", "bankNotes", "bank_notes", "notes",
+      ].includes(key))
+      .map((key) => bankLegacyEntry(key, input[key], rootNotes[key]))
+      .filter((e) => e && e.answer);
+  }
+
+  function bankNotesFromInput(input) {
+    const root = input && input.bankNotes ? input.bankNotes
+      : (input && input.bank_notes ? input.bank_notes : (input && input.notes ? input.notes : input));
+    if (!root || typeof root !== "object" || Array.isArray(root)) return [];
+    return Object.keys(root).filter((k) => !k.startsWith("__")).map((key) => {
+      const v = root[key] && typeof root[key] === "object" ? root[key] : {};
+      return {
+        key,
+        question: String(v.q || v.question || ""),
+        type: v.t !== undefined && v.t !== null && v.t !== "" ? Number(v.t) : null,
+        subject: String(v.subj || v.subject || ""),
+        class_name: String(v.cls || v.class_name || ""),
+        student_no: String(v.stu || v.student_no || ""),
+        student_name: String(v.who || v.student_name || ""),
+        updated_at: Number(v.at || v.updated_at || Date.now()),
+      };
+    });
+  }
+
+  function bankLegacyObject(entries) {
+    const out = {};
+    (entries || []).forEach((e) => {
+      const item = Object.assign({}, e.extra || {});
+      item.a = String(e.answer || e.a || "");
+      if (e.question || e.q) item.q = String(e.question || e.q);
+      if (e.type !== null && e.type !== undefined) item.t = Number(e.type);
+      if (e.subject || e.subj) item.subj = String(e.subject || e.subj);
+      if (e.class_name || e.cls) item.cls = String(e.class_name || e.cls);
+      if (e.student_no || e.stu) item.stu = String(e.student_no || e.stu);
+      if (e.student_name || e.who) item.who = String(e.student_name || e.who);
+      if (e.source || e.src) item.src = String(e.source || e.src);
+      item.at = Number(e.updated_at || e.at || Date.now());
+      out[e.key] = item;
+    });
+    return out;
+  }
+
+  function idbRequest(req) {
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB 请求失败"));
+    });
+  }
+
+  function idbDone(tx) {
+    return new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB 事务失败"));
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB 事务已中止"));
+    });
+  }
+
+  class IndexedDbBankRepository {
+    constructor() {
+      this.kind = "indexeddb";
+      this.dbPromise = null;
+    }
+
+    _open() {
+      if (this.dbPromise) return this.dbPromise;
+      const open = new Promise((resolve, reject) => {
+        const req = indexedDB.open(BANK_DB_NAME, BANK_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          const entries = db.createObjectStore(BANK_ENTRY_STORE, { keyPath: "key" });
+          entries.createIndex("key", "key", { unique: true });
+          entries.createIndex("questionNo", "question_no", { unique: false });
+          entries.createIndex("updatedAt", "updated_at", { unique: false });
+          entries.createIndex("imageHash", "image_hash", { unique: false });
+          db.createObjectStore(BANK_NOTE_STORE, { keyPath: "key" });
+          db.createObjectStore(BANK_META_STORE, { keyPath: "key" });
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => db.close();
+          resolve(db);
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB 打开失败"));
+        req.onblocked = () => reject(new Error("IndexedDB 被其他页面占用"));
+      });
+      this.dbPromise = open.then(async (db) => {
+        await this._migrateLegacy(db);
+        return db;
+      }).catch((e) => {
+        this.dbPromise = null;
+        throw e;
+      });
+      return this.dbPromise;
+    }
+
+    async _migrateLegacy(db) {
+      const marker = await idbRequest(
+        db.transaction(BANK_META_STORE, "readonly").objectStore(BANK_META_STORE).get("gmMigrationV1")
+      );
+      if (marker && marker.done) return;
+      const legacyBank = GM_getValue(BANK_KEY, {}) || {};
+      const legacyNotes = GM_getValue(NOTE_KEY, {}) || {};
+      const entries = bankEntriesFromInput(legacyBank, legacyNotes);
+      const notes = bankNotesFromInput(legacyNotes);
+      const tx = db.transaction([BANK_ENTRY_STORE, BANK_NOTE_STORE, BANK_META_STORE], "readwrite");
+      const entriesStore = tx.objectStore(BANK_ENTRY_STORE);
+      const notesStore = tx.objectStore(BANK_NOTE_STORE);
+      entries.forEach((entry) => entriesStore.put(entry));
+      notes.forEach((note) => notesStore.put(note));
+      tx.objectStore(BANK_META_STORE).put({
+        key: "gmMigrationV1",
+        done: true,
+        migratedAt: Date.now(),
+        sourceCount: entries.length,
+      });
+      await idbDone(tx);
+      logLine("info", `题库迁移：旧 GM 数据 ${entries.length} 条已写入 IndexedDB，旧值保留为备份`);
+    }
+
+    async lookup(keys, imageHash, questionNo) {
+      const db = await this._open();
+      const tx = db.transaction(BANK_ENTRY_STORE, "readonly");
+      const store = tx.objectStore(BANK_ENTRY_STORE);
+      let exact = null;
+      keys.forEach((key) => {
+        const req = store.get(String(key));
+        req.onsuccess = () => {
+          const value = req.result;
+          if (!exact && value && value.answer) exact = value;
+        };
+      });
+      await idbDone(tx);
+      if (exact) return Object.assign({}, exact, { key: exact.key, a: exact.answer });
+      const hash = String(imageHash || "").toLowerCase();
+      const no = Number(questionNo);
+      if (!hash || !Number.isFinite(no)) return null;
+      const candidates = await idbRequest(
+        db.transaction(BANK_ENTRY_STORE, "readonly")
+          .objectStore(BANK_ENTRY_STORE).index("questionNo").getAll(IDBKeyRange.only(no))
+      );
+      let best = null;
+      let bestDist = 13;
+      for (const candidate of candidates || []) {
+        if (!candidate.image_hash || candidate.answer === undefined) continue;
+        const dist = hammingHex(hash, candidate.image_hash);
+        if (dist <= 12 && dist < bestDist) {
+          best = candidate;
+          bestDist = dist;
+        }
+      }
+      return best ? Object.assign({}, best, { a: best.answer, near: bestDist }) : null;
+    }
+
+    async put(raw) {
+      const entry = bankNormalizeEntry(raw);
+      if (!entry) return false;
+      const db = await this._open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction([BANK_ENTRY_STORE, BANK_NOTE_STORE], "readwrite");
+        const entries = tx.objectStore(BANK_ENTRY_STORE);
+        const notes = tx.objectStore(BANK_NOTE_STORE);
+        let existing;
+        let note;
+        let reads = 2;
+        const ready = () => {
+          if (--reads > 0) return;
+          if (existing && Number(existing.updated_at) > entry.updated_at) return;
+          const merged = Object.assign({}, entry, existing ? { created_at: existing.created_at } : {});
+          if (note) {
+            if (!merged.question) merged.question = note.question || "";
+            if (merged.type === null || merged.type === undefined) merged.type = note.type;
+            merged.subject ||= note.subject || "";
+            merged.class_name ||= note.class_name || "";
+            merged.student_no ||= note.student_no || "";
+            merged.student_name ||= note.student_name || "";
+          }
+          entries.put({
+            key: merged.key,
+            answer: merged.answer,
+            question: merged.question || "",
+            type: merged.type,
+            subject: merged.subject || "",
+            class_name: merged.class_name || "",
+            student_no: merged.student_no || "",
+            student_name: merged.student_name || "",
+            source: merged.source || "",
+            created_at: merged.created_at,
+            updated_at: merged.updated_at,
+            alias_type: merged.alias_type,
+            image_hash: merged.image_hash || "",
+            question_no: merged.question_no,
+            aliases: merged.aliases,
+            extra: merged.extra || {},
+          });
+        };
+        const er = entries.get(entry.key);
+        er.onsuccess = () => { existing = er.result; ready(); };
+        const nr = notes.get(entry.key);
+        nr.onsuccess = () => { note = nr.result; ready(); };
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error("题库写入失败"));
+        tx.onabort = () => reject(tx.error || new Error("题库写入已中止"));
+      });
+    }
+
+    async delete(key) {
+      const db = await this._open();
+      const tx = db.transaction([BANK_ENTRY_STORE, BANK_NOTE_STORE], "readwrite");
+      tx.objectStore(BANK_ENTRY_STORE).delete(String(key));
+      tx.objectStore(BANK_NOTE_STORE).delete(String(key));
+      await idbDone(tx);
+      return true;
+    }
+
+    async count() {
+      const db = await this._open();
+      return idbRequest(
+        db.transaction(BANK_ENTRY_STORE, "readonly").objectStore(BANK_ENTRY_STORE).count()
+      );
+    }
+
+    async exportAll() {
+      const db = await this._open();
+      return idbRequest(
+        db.transaction(BANK_ENTRY_STORE, "readonly").objectStore(BANK_ENTRY_STORE).getAll()
+      );
+    }
+
+    async exportNotes() {
+      const db = await this._open();
+      return idbRequest(
+        db.transaction(BANK_NOTE_STORE, "readonly").objectStore(BANK_NOTE_STORE).getAll()
+      );
+    }
+
+    async merge(rawEntries) {
+      const entries = (rawEntries || []).map(bankNormalizeEntry).filter(Boolean);
+      if (!entries.length) return { incoming: 0, added: 0, updated: 0, unchanged: 0, finalCount: await this.count() };
+      const db = await this._open();
+      let added = 0, updated = 0, unchanged = 0;
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(BANK_ENTRY_STORE, "readwrite");
+        const store = tx.objectStore(BANK_ENTRY_STORE);
+        for (const entry of entries) {
+          const req = store.get(entry.key);
+          req.onsuccess = () => {
+            const current = req.result;
+            if (!current) {
+              store.put(entry);
+              added += 1;
+            } else {
+              const same = ["answer", "question", "type", "subject", "class_name",
+                "student_no", "student_name", "source", "image_hash", "question_no"]
+                .every((field) => (current[field] === undefined ? null : current[field])
+                  === (entry[field] === undefined ? null : entry[field]));
+              if (same) {
+                unchanged += 1;
+              } else {
+                store.put(Object.assign({}, current, entry, { created_at: current.created_at }));
+                updated += 1;
+              }
+            }
+          };
+        }
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("题库合并失败"));
+        tx.onabort = () => reject(tx.error || new Error("题库合并已中止"));
+      });
+      return { incoming: entries.length, added, updated, unchanged, finalCount: await this.count() };
+    }
+
+    async stats() {
+      const db = await this._open();
+      const total = await this.count();
+      let byQuestion = 0, withText = 0, latestAt = 0;
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(BANK_ENTRY_STORE, "readonly");
+        const req = tx.objectStore(BANK_ENTRY_STORE).openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const value = cursor.value || {};
+          if (String(value.key || "").startsWith("q")) byQuestion += 1;
+          if (value.question) withText += 1;
+          latestAt = Math.max(latestAt, Number(value.updated_at) || 0);
+          cursor.continue();
+        };
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("题库统计失败"));
+      });
+      return {
+        total, byQuestion, byPaper: total - byQuestion, withText, latestAt,
+        latestText: latestAt ? new Date(latestAt).toLocaleString("zh-CN") : "（无记录）",
+      };
+    }
+
+    async recent(limit) {
+      const db = await this._open();
+      const out = [];
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(BANK_ENTRY_STORE, "readonly");
+        const req = tx.objectStore(BANK_ENTRY_STORE).index("updatedAt").openCursor(null, "prev");
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor || out.length >= Math.max(1, Number(limit) || 30)) return;
+          out.push(cursor.value);
+          cursor.continue();
+        };
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("题库读取失败"));
+      });
+      return out;
+    }
+
+    async putNotes(notes) {
+      if (!notes || !notes.length) return 0;
+      const db = await this._open();
+      const tx = db.transaction(BANK_NOTE_STORE, "readwrite");
+      const store = tx.objectStore(BANK_NOTE_STORE);
+      notes.forEach((note) => {
+        if (note && note.key) store.put(Object.assign({}, note, { updated_at: Number(note.updated_at || note.at || Date.now()) }));
+      });
+      await idbDone(tx);
+      return notes.length;
+    }
+
+    async clear() {
+      const db = await this._open();
+      const tx = db.transaction([BANK_ENTRY_STORE, BANK_NOTE_STORE], "readwrite");
+      tx.objectStore(BANK_ENTRY_STORE).clear();
+      tx.objectStore(BANK_NOTE_STORE).clear();
+      await idbDone(tx);
+    }
+
+    async resetForTests(clearLegacy) {
+      const db = await this._open();
+      db.close();
+      this.dbPromise = null;
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.deleteDatabase(BANK_DB_NAME);
+        req.onsuccess = resolve;
+        req.onerror = () => reject(req.error || new Error("IndexedDB 删除失败"));
+        req.onblocked = () => reject(new Error("IndexedDB 删除被阻塞"));
+      });
+      if (clearLegacy) {
+        GM_setValue(BANK_KEY, {});
+        GM_setValue(NOTE_KEY, {});
+      }
+    }
+  }
+
+  class LegacyGmBankRepository {
+    constructor() {
+      this.kind = "gm-fallback";
+    }
+    _bank() { return GM_getValue(BANK_KEY, {}) || {}; }
+    _notes() { return GM_getValue(NOTE_KEY, {}) || {}; }
+    async lookup(keys, imageHash, questionNo) {
+      const bank = this._bank();
+      for (const key of keys || []) if (bank[key] && bank[key].a) return Object.assign({}, bank[key], { key, a: bank[key].a });
+      const hash = String(imageHash || "").toLowerCase();
+      const no = Number(questionNo);
+      if (!hash || !Number.isFinite(no)) return null;
+      let best = null, bestDist = 13;
+      Object.keys(bank).forEach((key) => {
+        const m = /^d([0-9a-f]+)@(\d+)$/i.exec(key);
+        if (!m || Number(m[2]) !== no) return;
+        const dist = hammingHex(hash, m[1]);
+        if (dist <= 12 && dist < bestDist) { best = key; bestDist = dist; }
+      });
+      return best ? Object.assign({}, bank[best], { key: best, a: bank[best].a, near: bestDist }) : null;
+    }
+    async put(raw) {
+      const entry = bankNormalizeEntry(raw);
+      if (!entry) return false;
+      const bank = this._bank();
+      const previous = bank[entry.key] || {};
+      if (Number(previous.at || 0) > Number(entry.updated_at || 0)) return true;
+      const note = this._notes()[entry.key] || {};
+      bank[entry.key] = Object.assign(
+        { a: entry.answer, at: entry.updated_at, src: entry.source || "learn" },
+        note.q ? { q: note.q } : (entry.question ? { q: entry.question } : {}),
+        entry.type !== null ? { t: entry.type } : (note.t !== undefined ? { t: note.t } : {}),
+        note.subj || entry.subject ? { subj: note.subj || entry.subject } : {},
+        note.cls || entry.class_name ? { cls: note.cls || entry.class_name } : {},
+        note.stu || entry.student_no ? { stu: note.stu || entry.student_no } : {},
+        note.who || entry.student_name ? { who: note.who || entry.student_name } : {},
+        entry.extra || {}
+      );
+      GM_setValue(BANK_KEY, bank);
+      return true;
+    }
+    async delete(key) {
+      const bank = this._bank();
+      if (Object.prototype.hasOwnProperty.call(bank, key)) {
+        delete bank[key];
+        GM_setValue(BANK_KEY, bank);
+      }
+      const notes = this._notes();
+      if (Object.prototype.hasOwnProperty.call(notes, key)) {
+        delete notes[key];
+        GM_setValue(NOTE_KEY, notes);
+      }
+      return true;
+    }
+    async count() { return Object.keys(this._bank()).filter((k) => !k.startsWith("__")).length; }
+    async exportAll() { return bankEntriesFromInput(this._bank(), this._notes()); }
+    async exportNotes() { return bankNotesFromInput(this._notes()); }
+    async merge(rawEntries) {
+      const entries = (rawEntries || []).map(bankNormalizeEntry).filter(Boolean);
+      const bank = this._bank();
+      let added = 0, updated = 0, unchanged = 0;
+      entries.forEach((entry) => {
+        if (!bank[entry.key]) added += 1;
+        else if (Number(entry.updated_at) >= Number(bank[entry.key].at || 0)) updated += 1;
+        else { unchanged += 1; return; }
+        bank[entry.key] = Object.assign(bankLegacyObject([entry])[entry.key]);
+      });
+      GM_setValue(BANK_KEY, bank);
+      return { incoming: entries.length, added, updated, unchanged, finalCount: await this.count() };
+    }
+    async stats() {
+      const bank = this._bank();
+      const keys = Object.keys(bank).filter((k) => !k.startsWith("__"));
+      const byQuestion = keys.filter((k) => k[0] === "q").length;
+      const withText = keys.filter((k) => bank[k] && bank[k].q).length;
+      const latestAt = keys.reduce((n, k) => Math.max(n, Number(bank[k] && bank[k].at) || 0), 0);
+      return { total: keys.length, byQuestion, byPaper: keys.length - byQuestion, withText, latestAt,
+        latestText: latestAt ? new Date(latestAt).toLocaleString("zh-CN") : "（无记录）" };
+    }
+    async recent(limit) {
+      return Object.keys(this._bank()).filter((k) => !k.startsWith("__"))
+        .sort((a, b) => Number(this._bank()[b].at || 0) - Number(this._bank()[a].at || 0))
+        .slice(0, Math.max(1, Number(limit) || 30))
+        .map((key) => bankLegacyEntry(key, this._bank()[key], this._notes()[key]));
+    }
+    async putNotes(notes) {
+      const all = this._notes();
+      (notes || []).forEach((note) => { if (note && note.key) all[note.key] = note; });
+      GM_setValue(NOTE_KEY, all);
+      return (notes || []).length;
+    }
+    async clear() {
+      GM_setValue(BANK_KEY, {});
+      GM_setValue(NOTE_KEY, {});
+    }
+    async resetForTests(clearLegacy) {
+      if (clearLegacy) await this.clear();
+    }
+  }
+
+  class NativeBankRepository {
+    constructor() { this.kind = "android-sqlite"; }
+    async lookup(keys, imageHash, questionNo) { return window.YzjBank.lookup(keys, imageHash, questionNo); }
+    async put(entry) { return window.YzjBank.put(entry); }
+    async delete(key) { return window.YzjBank.delete(key); }
+    async count() { return window.YzjBank.count(); }
+    async exportAll() { return window.YzjBank.exportAll(); }
+    async exportNotes() { return window.YzjBank.exportNotes(); }
+    async merge(entries) { return window.YzjBank.merge(entries); }
+    async stats() { return window.YzjBank.stats(); }
+    async recent(limit) { return window.YzjBank.recent(limit); }
+    async putNotes(notes) { return window.YzjBank.putNotes(notes); }
+    async clear() { window.YzjBank.clear(); }
+    async resetForTests(clearLegacy) {
+      await this.clear();
+      if (clearLegacy) { GM_setValue(BANK_KEY, {}); GM_setValue(NOTE_KEY, {}); }
+    }
+  }
+
+  function bankFallbackWarning(reason) {
+    if (bankStorageWarningShown) return;
+    bankStorageWarningShown = true;
+    const msg = "题库存储告警：IndexedDB 不可用（" + reason + "），已回退旧 GM 存储；大题库会变慢";
+    logLine("warn", msg);
+    toast(msg, 12000);
+  }
+
+  async function bankRepository() {
+    if (!bankRepoPromise) {
+      bankRepoPromise = (async () => {
+        if (window.YzjBank && window.YzjBank.storage === "sqlite") {
+          logLine("info", "题库存储：Android SQLite");
+          return new NativeBankRepository();
+        }
+        if (window.indexedDB) {
+          try {
+            const repo = new IndexedDbBankRepository();
+            await repo._open();
+            logLine("info", "题库存储：IndexedDB");
+            return repo;
+          } catch (e) {
+            bankFallbackWarning(e.message || e);
+            return new LegacyGmBankRepository();
+          }
+        }
+        bankFallbackWarning("浏览器不支持 IndexedDB");
+        return new LegacyGmBankRepository();
+      })();
+    }
+    return bankRepoPromise;
+  }
+
+  async function bankStorageInfo() {
+    const repo = await bankRepository();
+    return { kind: repo.kind, warning: bankStorageWarningShown };
+  }
+
+  async function bankTestReset(clearLegacy = true, options = {}) {
+    const repo = await bankRepository();
+    if (options.clearLegacy !== undefined) clearLegacy = options.clearLegacy;
+    await repo.resetForTests(clearLegacy);
+    bankRepoPromise = null;
+    bankStorageWarningShown = false;
+  }
+
+  async function bankAll() {
+    return bankLegacyObject(await (await bankRepository()).exportAll());
+  }
+
+  async function bankNotesAll() {
+    const out = {};
+    (await (await bankRepository()).exportNotes()).forEach((note) => {
+      if (!note || !note.key) return;
+      out[note.key] = {
+        q: note.question || note.q || "",
+        t: note.type !== undefined ? note.type : note.t,
+        subj: note.subject || note.subj || "",
+        cls: note.class_name || note.cls || "",
+        stu: note.student_no || note.stu || "",
+        who: note.student_name || note.who || "",
+        at: note.updated_at || note.at || 0,
+      };
+    });
+    return out;
+  }
+
+  async function bankStats() {
+    return (await bankRepository()).stats();
+  }
+
+  async function bankMeta(bank) {
+    if (bank) {
+      const keys = Object.keys(bank).filter((k) => !k.startsWith("__"));
+      let latest = 0;
+      keys.forEach((k) => { latest = Math.max(latest, Number(bank[k] && bank[k].at) || 0); });
+      return { count: keys.length, latestAt: latest,
+        latestText: latest ? new Date(latest).toLocaleString("zh-CN") : "（无记录）" };
+    }
+    return bankStats();
+  }
 
   /**
-   * 查题库：先精确命中（keys 里任意一把），再对"文档感知哈希"做近似匹配。
-   * 阈值 12/64 是实测定的：同一张图重压缩后距离只有 2~8，而不同试卷之间距离约 38。
-   * 近似匹配只在同一题号内比较，避免误命中别的题。
+   * 精确 key 由仓储的主键/索引查询；图片近似只取同一题号的候选集，不扫全库。
    */
-  function bankLookup(keys, imageFp, index) {
-    const bank = bankAll();
-    for (const k of keys) if (bank[k] && bank[k].a) return { key: k, ...bank[k] };
-    if (imageFp && imageFp.dh && index) {
-      let best = null, bestDist = 13;
-      for (const k of Object.keys(bank)) {
-        const m = /^d([0-9a-f]+)@(\d+)$/.exec(k);
-        if (!m || Number(m[2]) !== Number(index)) continue;
-        const dist = hammingHex(m[1], imageFp.dh);
-        if (dist <= 12 && dist < bestDist) { best = k; bestDist = dist; }
-      }
-      if (best) return { key: best, ...bank[best], near: bestDist };
-    }
-    return null;
+  async function bankLookup(keys, imageFp, index) {
+    return (await bankRepository()).lookup(keys, imageFp && imageFp.dh, index);
   }
 
-  function bankPut(key, answer, src) {
-    if (!key || !answer) return;
-    const bank = bankAll();
-    // v1.4.4：把"这道题是什么"（题干 + 题型）一并存进条目，导出的 JSON 才看得懂、改得动
-    const note = (GM_getValue(NOTE_KEY, {}) || {})[key];
-    bank[key] = Object.assign({ a: String(answer), at: Date.now(), src: src || "learn" },
-      note ? { q: note.q, t: note.t, subj: note.subj, cls: note.cls, stu: note.stu, who: note.who } : {});
-    const keys = Object.keys(bank);
-    if (keys.length > BANK_MAX) {
-      keys.sort((x, y) => (bank[x].at || 0) - (bank[y].at || 0))
-        .slice(0, keys.length - BANK_MAX).forEach((k) => delete bank[k]);
-    }
-    GM_setValue(BANK_KEY, bank);
+  async function bankPut(key, answer, src, meta) {
+    if (!key || !answer) return false;
+    const now = Date.now();
+    const note = Object.assign({}, meta || {});
+    const entry = bankNormalizeEntry(Object.assign({
+      key, answer: String(answer), source: src || "learn", created_at: now, updated_at: now,
+      question: note.q || note.question || "", type: note.t !== undefined ? note.t : note.type,
+      subject: note.subj || note.subject || "", class_name: note.cls || note.class_name || "",
+      student_no: note.stu || note.student_no || "", student_name: note.who || note.student_name || "",
+    }));
+    return (await bankRepository()).put(entry);
   }
 
-  // ---------------------------------------------------- 题库便签（v1.4.4）
-  // 判题时先把「这一题是什么」按 key 记下来；等交卷自学习写入答案时再合并进条目。
-  // 这样导出的题库里就有题干，能看懂、能搜、能改。
-  const NOTE_KEY = "bankNotes";
-  const NOTE_MAX = BANK_MAX;
+  async function bankDel(key) {
+    if (!key) return false;
+    return (await bankRepository()).delete(key);
+  }
+
+  async function bankMerge(items) {
+    const entries = bankEntriesFromInput(items, items && (items.bankNotes || items.notes));
+    const repo = await bankRepository();
+    const result = await repo.merge(entries);
+    const stats = await repo.stats();
+    return {
+      added: result.added || 0,
+      updated: result.updated || 0,
+      skipped: Math.max(0, Number(result.incoming || entries.length) - Number(result.added || 0) - Number(result.updated || 0) - Number(result.unchanged || 0)),
+      total: result.finalCount || stats.total || 0,
+      latestText: stats.latestText || "（无记录）",
+    };
+  }
+
+  async function bankPreview(items) {
+    const entries = bankEntriesFromInput(items, items && (items.bankNotes || items.notes));
+    const current = await bankAll();
+    let added = 0, updated = 0, older = 0, skipped = 0;
+    entries.forEach((entry) => {
+      if (!entry.answer) { skipped += 1; return; }
+      const cur = current[entry.key];
+      if (!cur) added += 1;
+      else if (Number(entry.updated_at) > Number(cur.at || 0)) updated += 1;
+      else older += 1;
+    });
+    return { added, updated, older, skipped, localCount: Object.keys(current).filter((k) => !k.startsWith("__")).length };
+  }
 
   // -------------------------------------------------- 来源标注（v1.4.7）
   // 每题记三样：哪门课（tc_name）、哪个班（tt_name）、哪个账号（学号 + 姓名）。
@@ -3087,135 +3752,84 @@ const YZJ_VERSION = "1.6.8";
     };
   }
 
-  function bankNoteMany(keysByNo, questions, info) {
+  async function bankNoteMany(keysByNo, questions, info) {
     if (!questions || !questions.length) return 0;
-    const meta = metaFor(info);                  // v1.4.7：这一题是哪门课、哪个班
-    const acc = accountTag();                    //           以及是哪个账号收的
-    const notes = GM_getValue(NOTE_KEY, {}) || {};
-    let added = 0;
+    const meta = metaFor(info);
+    const acc = accountTag();
+    const notes = [];
     for (let i = 0; i < questions.length; i += 1) {
       const q = questions[i];
       const desc = (q && q.desc ? String(q.desc) : "").replace(/\s+/g, " ").trim().slice(0, 100);
-      if (!desc) continue;                       // 图片版没有题干，只能靠图片指纹
-      const note = { q: desc, t: Number(q.type), at: Date.now(),
-                     subj: meta.subj, cls: meta.cls, stu: acc.stu, who: acc.who };
-      for (const k of (keysByNo[i + 1] || [])) {
-        // v1.4.7：题干/题型只写给"按题干"的 q 键（其它键本来也没题干）；
-        // 但来源标注（课程/班级/学号）每个键都写，图片版的 i/d/p 键也要能看出是哪一科。
-        const isQ = k[0] === "q";
-        const nk = isQ ? note : { at: note.at, subj: note.subj, cls: note.cls, stu: note.stu, who: note.who };
-        const cur = notes[k];
-        if (!cur || cur.q !== nk.q || cur.t !== nk.t
-            || cur.subj !== nk.subj || cur.stu !== nk.stu) { notes[k] = nk; added += 1; }
+      if (!desc) continue;
+      for (const key of (keysByNo[i + 1] || [])) {
+        const isQuestionKey = key[0] === "q";
+        notes.push({
+          key,
+          question: isQuestionKey ? desc : "",
+          type: isQuestionKey ? Number(q.type) : null,
+          subject: meta.subj,
+          class_name: meta.cls,
+          student_no: acc.stu,
+          student_name: acc.who,
+          updated_at: Date.now(),
+        });
       }
     }
-    if (!added) return 0;
-    const ks = Object.keys(notes);
-    if (ks.length > NOTE_MAX) {                  // 超了就按写入时间裁掉最老的
-      ks.sort((x, y) => (notes[x].at || 0) - (notes[y].at || 0))
-        .slice(0, ks.length - NOTE_MAX).forEach((k) => delete notes[k]);
-    }
-    GM_setValue(NOTE_KEY, notes);
-    return added;
-  }
-
-  function bankDel(key) {
-    const bank = bankAll();
-    if (bank[key]) { delete bank[key]; GM_setValue(BANK_KEY, bank); }
-  }
-
-  function bankStats() {
-    const bank = bankAll();
-    const keys = Object.keys(bank);
-    const byQuestion = keys.filter((k) => k[0] === "q").length;
-    const withText = keys.filter((k) => bank[k] && bank[k].q).length;   // 已记录题干（v1.4.4）
-    return { total: keys.length, byQuestion, byPaper: keys.length - byQuestion, withText };
-  }
-
-  /** 题库"元信息"：条数 + 最后更新时间（用于导入时判断哪份更新） */
-  function bankMeta(bank) {
-    const items = bank || bankAll();
-    const keys = Object.keys(items).filter((k) => !k.startsWith("__"));
-    let latest = 0;
-    keys.forEach((k) => { const at = Number(items[k] && items[k].at) || 0; if (at > latest) latest = at; });
-    return { count: keys.length, latestAt: latest, latestText: latest ? new Date(latest).toLocaleString("zh-CN") : "（无记录）" };
-  }
-
-  /**
-   * 合并导入的题库条目（纯函数，便于测试）：
-   *  - 跳过没有答案的条目和 __meta__ 这类元数据；
-   *  - 同 key 覆盖（后来者赢），分别统计 新增 / 覆盖 / 跳过。
-   */
-  function bankMerge(items) {
-    const bank = bankAll();
-    let added = 0, updated = 0, skipped = 0;
-    Object.keys(items || {}).forEach((k) => {
-      if (k.startsWith("__")) return;
-      const v = items[k];
-      if (!v || !v.a) { skipped += 1; return; }
-      const existed = Object.prototype.hasOwnProperty.call(bank, k);
-      // v1.4.4：导入时保留题干/题型（导出文件里能看到、也能手改）
-      const keep = {};
-      if (v.q) keep.q = String(v.q).slice(0, 100);
-      if (v.t !== undefined && v.t !== null) keep.t = Number(v.t);
-      bank[k] = Object.assign({ a: String(v.a), at: Number(v.at) || Date.now(), src: "import" }, keep);
-      if (existed) updated += 1; else added += 1;
-    });
-    GM_setValue(BANK_KEY, bank);
-    return { added, updated, skipped, total: bankMeta(bank).count, latestText: bankMeta(bank).latestText };
-  }
-
-  /** 只预览"导入会发生什么"，不写任何东西（危险操作先给用户看） */
-  function bankPreview(items) {
-    const bank = bankAll();
-    let added = 0, updated = 0, older = 0, skipped = 0;
-    Object.keys(items || {}).forEach((k) => {
-      if (k.startsWith("__")) return;
-      const v = items[k];
-      if (!v || !v.a) { skipped += 1; return; }
-      const cur = bank[k];
-      if (!cur) added += 1;
-      else if (Number(v.at || 0) > Number(cur.at || 0)) updated += 1;
-      else older += 1;
-    });
-    return { added, updated, older, skipped, localCount: bankMeta(bank).count };
+    if (!notes.length) return 0;
+    return (await bankRepository()).putNotes(notes);
   }
 
   /** 交卷后自学习：官方判对 → 入库；判错 → 剔除（避免污染题库） */
-  function bankLearn(keysByNo, answersByNo, rows) {
+  async function bankLearn(keysByNo, answersByNo, rows) {
     let added = 0, removed = 0;
-    (rows || []).forEach((row, i) => {
+    for (let i = 0; i < (rows || []).length; i += 1) {
+      const row = rows[i];
       const no = row.no || i + 1;
       const keys = keysByNo[no] || [];
       const mine = answersByNo[no];
-      if (!keys.length || !mine) return;
-      if (row.right === 1) { keys.forEach((k) => bankPut(k, mine, "official")); added += 1; }
-      else if (row.right === 0) { keys.forEach((k) => bankDel(k)); removed += 1; }
-    });
+      if (!keys.length || !mine) continue;
+      if (row.right === 1) {
+        for (const key of keys) if (await bankPut(key, mine, "official")) added += 1;
+      } else if (row.right === 0) {
+        for (const key of keys) if (await bankDel(key)) removed += 1;
+      }
+    }
     if (added || removed) logLine("info", `题库自学习：写入/更新 ${added} 题，剔除 ${removed} 题`);
     return { added, removed };
   }
 
-  function openBank() {
-    const st = bankStats();
-    const bank = bankAll();
-    const meta = bankMeta(bank);
-    const recent = Object.keys(bank)
-      .sort((a, b) => (bank[b].at || 0) - (bank[a].at || 0)).slice(0, 30)
-      .map((k) => `<div class="yzj-row" style="font-size:12px">
-        ${bank[k].q ? `<div>${esc(bank[k].q)}</div>` : `<div class="yzj-tip">${esc(k)}</div>`}
-        ${bank[k].t !== undefined ? `<span class="yzj-tip">[${esc(Q_TYPE_NAME[Number(bank[k].t)] || bank[k].t)}]</span> ` : ""}
-        → <span class="yzj-ans">${esc(bank[k].a)}</span>
-        <span class="yzj-tip">${new Date(bank[k].at).toLocaleString("zh-CN")}　${esc(bank[k].src || "")}</span></div>`).join("");
+  async function openBank() {
+    let st = { total: 0, byQuestion: 0, byPaper: 0, withText: 0, latestText: "（无记录）" };
+    let recent = {};
+    let repoKind = "读取中";
+    try {
+      const repo = await bankRepository();
+      repoKind = repo.kind === "android-sqlite" ? "Android SQLite"
+        : (repo.kind === "indexeddb" ? "IndexedDB" : "旧 GM 回退");
+      st = await repo.stats();
+      recent = bankLegacyObject(await repo.recent(30));
+    } catch (e) {
+      toast("题库读取失败：" + e.message, 10000);
+      logLine("error", "题库读取失败：" + e.message);
+      return;
+    }
+    const rows = Object.keys(recent).map((key) => {
+      const value = recent[key];
+      return `<div class="yzj-row" style="font-size:12px">
+        ${value.q ? `<div>${esc(value.q)}</div>` : `<div class="yzj-tip">${esc(key)}</div>`}
+        ${value.t !== undefined && value.t !== null ? `<span class="yzj-tip">[${esc(Q_TYPE_NAME[Number(value.t)] || value.t)}]</span> ` : ""}
+        → <span class="yzj-ans">${esc(value.a)}</span>
+        <span class="yzj-tip">${new Date(value.at).toLocaleString("zh-CN")}　${esc(value.src || "")}</span></div>`;
+    }).join("");
     const mask = document.createElement("div");
     mask.className = "yzj-mask";
     mask.innerHTML = `<div class="yzj-dialog" style="width:520px">
       <h3 style="margin:0 0 8px;font-size:15px">题库（本地答案库）</h3>
       <div>共 <b>${st.total}</b> 条：按题干 <b>${st.byQuestion}</b> 条、按卷子+题号 <b>${st.byPaper}</b> 条
         ${st.withText ? `（其中 <b>${st.withText}</b> 条记了题干，导出后能看懂）` : ""}
-        　最后更新：<b>${meta.latestText}</b></div>
-      <div class="yzj-tip" style="margin:4px 0 8px">命中题库的题直接作答、不再调用 AI；交卷后官方判定答对的题会自动写回题库。</div>
-      <div style="max-height:45vh;overflow:auto;background:#fafbfc;border-radius:8px;padding:6px">${recent || '<div class="yzj-tip">题库还是空的。</div>'}</div>
+        　最后更新：<b>${esc(st.latestText)}</b></div>
+      <div class="yzj-tip" style="margin:4px 0 8px">存储：<b>${repoKind}</b>。命中题库的题直接作答，不再调用 AI；交卷后官方判定答对的题会自动写回题库。</div>
+      <div style="max-height:45vh;overflow:auto;background:#fafbfc;border-radius:8px;padding:6px">${rows || '<div class="yzj-tip">题库还是空的。</div>'}</div>
       <div style="text-align:right;margin-top:12px">
         <span class="yzj-btn gray" data-a="close">关闭</span>
         <span class="yzj-btn gray" data-a="exp">导出题库</span>
@@ -3225,21 +3839,24 @@ const YZJ_VERSION = "1.6.8";
     document.body.appendChild(mask);
     mask.querySelector('[data-a="close"]').onclick = () => mask.remove();
     mask.querySelector('[data-a="clear"]').onclick = async () => {
-      const n = bankStats().total;
+      const n = st.total;
       const ok = await askConfirmEx("清空题库？",
         `将删除本机全部 <b>${n}</b> 条题库记录，<b>不可恢复</b>。<br>`
         + `<span class="yzj-tip">建议先点「导出题库」备份一份；如果你在另一台设备上还有题库，也可以之后重新导入。</span>`,
         "确认清空", "清空");
       if (!ok) return;
-      GM_setValue(BANK_KEY, {});
-      mask.remove();
-      toast("题库已清空（可用「导入题库」恢复）", 6000);
-      logLine("warn", `用户清空了题库（原有 ${n} 条）`);
+      try {
+        await (await bankRepository()).clear();
+        mask.remove();
+        toast("题库已清空（可用「导入题库」恢复）", 6000);
+        logLine("warn", `用户清空了题库（原有 ${n} 条）`);
+      } catch (e) {
+        toast("清空失败：" + e.message, 10000);
+      }
     };
-    mask.querySelector('[data-a="exp"]').onclick = () => {
-      const all = bankAll();
-      const m = bankMeta(all);
-      // 带上 __meta__：导入方就能看到"这份库多少条、何时导出、来自哪个账号"
+    mask.querySelector('[data-a="exp"]').onclick = async () => {
+      const all = await bankAll();
+      const m = await bankMeta(all);
       const payload = {
         __meta__: {
           app: "yzj-csgmooc-helper", version: YZJ_VERSION, exportedAt: Date.now(),
@@ -3256,70 +3873,74 @@ const YZJ_VERSION = "1.6.8";
       document.body.appendChild(a); a.click(); a.remove();
       toast(`题库已导出（${m.count} 条）`, 5000);
     };
-    // v1.4.4：导出 CSV（Excel 能直接打开、直接改；JSON 那个是给导入用的）
-    mask.querySelector('[data-a="expcsv"]').onclick = () => {
-      const all = bankAll();
-      const rows = [["key", "题型", "题干", "答案", "写入时间", "来源"]];
-      Object.keys(all).forEach((k) => {
-        const v = all[k] || {};
-        if (!v.a) return;
-        rows.push([k, Q_TYPE_NAME[Number(v.t)] || (v.t === undefined ? "" : String(v.t)),
-          v.q || "", v.a,
-          v.at ? new Date(v.at).toLocaleString("zh-CN") : "", v.src || ""]);
+    mask.querySelector('[data-a="expcsv"]').onclick = async () => {
+      const all = await bankAll();
+      const csvRows = [["key", "题型", "题干", "答案", "写入时间", "来源"]];
+      Object.keys(all).forEach((key) => {
+        const value = all[key] || {};
+        if (!value.a) return;
+        csvRows.push([
+          key,
+          Q_TYPE_NAME[Number(value.t)] || (value.t === undefined ? "" : String(value.t)),
+          value.q || "",
+          value.a,
+          value.at ? new Date(value.at).toLocaleString("zh-CN") : "",
+          value.src || "",
+        ]);
       });
-      const csv = "\uFEFF" + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+      const csv = "\uFEFF" + csvRows.map((row) =>
+        row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")
+      ).join("\r\n");
       const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
       a.download = `yzj-bank-${new Date().toISOString().slice(0, 10)}.csv`;
       document.body.appendChild(a); a.click(); a.remove();
-      toast(`已导出 CSV（${rows.length - 1} 条，Excel 可直接打开）`, 6000);
+      toast(`已导出 CSV（${csvRows.length - 1} 条，Excel 可直接打开）`, 6000);
     };
     mask.querySelector('[data-a="imp"]').onclick = () => {
       const input = document.createElement("input");
       input.type = "file";
       input.accept = ".json";
       input.onchange = () => {
-        const f = input.files && input.files[0];
-        if (!f) return;
-        const fr = new FileReader();
-        fr.onload = () => {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
           try {
-            const inc = JSON.parse(String(fr.result));
-            const src = inc && inc.__meta__ ? inc.__meta__ : {};     // 老版本导出的文件（没有 __meta__）也能导
-            const before = bankMeta();
-            const pv = bankPreview(inc);
-            // 导入会覆盖同名条目 → 先给"将要发生什么"，用户确认后才真正写入
-            askConfirmEx("确认导入题库？",
-              `<b>来源文件</b>：${esc(f.name)}<br>`
+            const incoming = JSON.parse(String(reader.result));
+            const src = incoming && incoming.__meta__ ? incoming.__meta__ : {};
+            const before = await bankMeta();
+            const preview = await bankPreview(incoming);
+            const ok = await askConfirmEx("确认导入题库？",
+              `<b>来源文件</b>：${esc(file.name)}<br>`
               + `<b>来源题库</b>：${src.count ? esc(String(src.count)) + " 条" : "（未标注）"}`
               + `${src.latestAt ? "　最后更新 " + esc(new Date(Number(src.latestAt)).toLocaleString("zh-CN")) : ""}`
               + `${src.account ? "<br>来自账号：" + esc(String(src.account)) : ""}`
               + `<hr style="border:none;border-top:1px dashed #e5e9ef;margin:8px 0">`
-              + `本机现有 <b>${pv.localCount}</b> 条；本次将 <b>新增 ${pv.added}</b> 条、`
-              + `<b>覆盖同名 ${pv.updated}</b> 条` + (pv.older ? `、跳过较旧 ${pv.older} 条` : "")
-              + (pv.skipped ? `、跳过无效 ${pv.skipped} 条` : "")
+              + `本机现有 <b>${preview.localCount}</b> 条；本次将 <b>新增 ${preview.added}</b> 条、`
+              + `<b>覆盖同名 ${preview.updated}</b> 条` + (preview.older ? `、跳过较旧 ${preview.older} 条` : "")
               + `<div class="yzj-tip" style="margin-top:6px">合并规则：保留本机其它条目，同 key 以导入文件里的为准。</div>`,
-              "确认导入").then((ok) => {
-              if (!ok) { toast("已取消导入"); return; }
-              finishImport(f, inc, src, before);
-            });
-          } catch (e) { toast("导入失败：" + e.message); }
+              "确认导入");
+            if (!ok) { toast("已取消导入"); return; }
+            await finishImport(file, incoming, src, before);
+          } catch (e) {
+            toast("导入失败：" + e.message, 10000);
+            logLine("error", "题库导入失败：" + e.message);
+          }
         };
-        fr.readAsText(f);
+        reader.readAsText(file);
       };
       input.click();
     };
   }
 
-  /** 导入确认后的实际写入 + 报告（拆出来是为了让"确认"这步干净） */
-  function finishImport(file, inc, src, before) {
-    const r = bankMerge(inc);
-    document.querySelectorAll(".yzj-mask").forEach((m) => m.remove());
-    // 导入报告：来源信息 + 本机变化 + 合并结果（D：方便判断哪份更新）
-    const rep = document.createElement("div");
-    rep.className = "yzj-mask";
-    rep.innerHTML = `<div class="yzj-dialog" style="width:470px">
+  async function finishImport(file, incoming, src, before) {
+    const result = await bankMerge(incoming);
+    document.querySelectorAll(".yzj-mask").forEach((mask) => mask.remove());
+    const report = document.createElement("div");
+    report.className = "yzj-mask";
+    report.innerHTML = `<div class="yzj-dialog" style="width:470px">
       <h3 style="margin:0 0 8px;font-size:15px">导入完成</h3>
       <div class="yzj-row"><b>来源文件</b>：${esc(file.name)}</div>
       <div class="yzj-row"><b>来源题库</b>：${src.count ? esc(String(src.count)) + " 条" : "（未标注条数）"}
@@ -3327,14 +3948,14 @@ const YZJ_VERSION = "1.6.8";
       ${src.exportedAt ? "<br>导出时间：" + esc(new Date(Number(src.exportedAt)).toLocaleString("zh-CN")) : ""}
       ${src.account ? "<br>来自账号：" + esc(String(src.account)) + (src.stuId ? "（" + esc(String(src.stuId)) + "）" : "") : ""}</div>
       <div class="yzj-row"><b>本机题库</b>：导入前 ${before.count} 条（最后更新 ${esc(before.latestText)}）<br>
-      导入后 <b>${r.total}</b> 条（最后更新 ${esc(r.latestText)}）</div>
-      <div class="yzj-row"><b>合并结果</b>：新增 <b>${r.added}</b> 条，覆盖同名 <b>${r.updated}</b> 条${r.skipped ? `，跳过无效 <b>${r.skipped}</b> 条` : ""}</div>
+      导入后 <b>${result.total}</b> 条（最后更新 ${esc(result.latestText)}）</div>
+      <div class="yzj-row"><b>合并结果</b>：新增 <b>${result.added}</b> 条，覆盖同名 <b>${result.updated}</b> 条${result.skipped ? `，跳过无效 <b>${result.skipped}</b> 条` : ""}</div>
       <div class="yzj-tip" style="margin-top:6px">合并规则：保留本机已有条目，同 key 以导入的为准，不会删除其它条目。</div>
       <div style="text-align:right;margin-top:12px"><span class="yzj-btn" data-a="ok">知道了</span></div></div>`;
-    document.body.appendChild(rep);
-    rep.querySelector('[data-a="ok"]').onclick = () => rep.remove();
-    toast(`导入完成：新增 ${r.added}，覆盖 ${r.updated}`, 8000);
-    logLine("info", `题库导入：来源 ${src.count || "?"} 条，新增 ${r.added}，覆盖 ${r.updated}，跳过 ${r.skipped}`);
+    document.body.appendChild(report);
+    report.querySelector('[data-a="ok"]').onclick = () => report.remove();
+    toast(`导入完成：新增 ${result.added}，覆盖 ${result.updated}`, 8000);
+    logLine("info", `题库导入：来源 ${src.count || "?"} 条，新增 ${result.added}，覆盖 ${result.updated}`);
   }
 
   function histAll() { return GM_getValue("history", []) || []; }
@@ -3955,14 +4576,14 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
   }
 
   /** 交卷出成绩后的统一收尾：回填历史成绩 + 按官方判定自学习题库 */
-  function applyScoreAndLearn(info, graded) {
+  async function applyScoreAndLearn(info, graded) {
     if (!graded) return;
     histUpdate(info.tmid, { score: graded.score, right: graded.right, total: graded.total });
     if (!CFG.bankLearn || !graded.rows) return;
     const entry = histAll().find((h) => String(h.tmid) === String(info.tmid) && h.keys);
     if (!entry) return;
     try {
-      const r = bankLearn(entry.keys, entry.answers || {}, graded.rows);
+      const r = await bankLearn(entry.keys, entry.answers || {}, graded.rows);
       if (r.added || r.removed) say(`  题库自学习：+${r.added} / -${r.removed}`);
     } catch (e) { logLine("warn", "题库自学习失败：" + e.message); }
   }
@@ -4079,7 +4700,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
       ? "已交卷（成绩待出）" : `得分 ${graded.score} 分（${graded.right}/${graded.total} 题正确）`;
     say("交卷成功：" + scoreText);
     if (CFG.readScoreAfterFinalize) toast("交卷成功！" + scoreText, 9000);
-    applyScoreAndLearn(info, graded);
+    await applyScoreAndLearn(info, graded);
     return { ok: true, score: graded.score, right: graded.right, total: graded.total, graded };
   }
 
@@ -4122,7 +4743,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         const txt = g.score === null || g.score === undefined ? "已交卷（成绩待出）" : `得分 ${g.score} 分（${g.right}/${g.total} 题正确）`;
         say("交卷成功：" + txt);
         if (CFG.readScoreAfterFinalize) toast("交卷成功！" + txt, 9000);
-        applyScoreAndLearn(info, g);
+        await applyScoreAndLearn(info, g);
         return { ok: true, score: g.score, right: g.right, total: g.total };
       }
     }
@@ -4182,7 +4803,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
           const txt = g.score === null || g.score === undefined ? "已交卷（成绩待出）" : `得分 ${g.score} 分（${g.right}/${g.total} 题正确）`;
           say("延迟交卷成功：" + txt);
           toast(`${item.title || item.name} 延迟交卷成功：${txt}`, 9000);
-          applyScoreAndLearn(item, g);
+          await applyScoreAndLearn(item, g);
           const st = UA.read();
           if (st && st.active) { st.done.push(item.tmid); st.scores[item.tmid] = g.score; UA.write(st); }
         }
@@ -4295,7 +4916,8 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     acquireLock, lockInfo, releaseLock, lockBusyMessage,
     deliverSubmit, enqueueSubmit, submitQueueAll, processSubmitQueue,
     uaTick, uaStart, uaStop, buildPrompt, buildTextPrompt, askAI, esc,
-    bankKeys, bankPut, bankLookup, bankDel, bankStats, bankAll, bankLearn, openBank,
+    bankKeys, bankPut, bankLookup, bankDel, bankStats, bankAll, bankNotesAll, bankLearn, bankMerge,
+    bankPreview, bankStorageInfo, bankTestReset, bankEntriesFromInput, openBank,
     imageFingerprints, fetchImageBlob, gmFetchImageBlob, upscaleImageBlob, dHash64, normText, hash32, applyScoreAndLearn,
     hammingHex,
     // v1.4.0

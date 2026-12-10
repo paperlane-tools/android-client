@@ -2,7 +2,7 @@
 
 把“刷题助手”和“资料助手”放进一个安卓 App，并提供多实例、扫码登录、日志模式和本地配置。
 
-> **状态：v1.0.4 正式签名版**
+> **状态：v1.0.5 正式签名版**
 >
 > **适用平台：** 易智教云课堂（`csgmooc.com`）
 >
@@ -10,7 +10,7 @@
 
 - 下载：[Releases](https://github.com/paperlane-tools/android-client/releases)
 - 包名：`com.yzj.client`（debug 包为 `com.yzj.client.debug`）
-- 当前内置脚本：答题助手 `v1.6.8`、资料助手 `v1.3.1`
+- 当前内置脚本：答题助手 `v1.6.9`、资料助手 `v1.3.1`
 
 > 安卓版仍是测试项目。追求稳定时，请优先在电脑浏览器里使用
 > [quiz-helper](https://github.com/paperlane-tools/quiz-helper) 和
@@ -115,14 +115,19 @@
 
 ## 题库
 
-每个实例可以单独管理题库：
+题库由全部实例共享，底层使用 SQLite。每个实例可以导入、导出或清空题库：
 
 - 导出题库到文件；
 - 从文件导入；
 - 从剪贴板导入；
 - 清空本地题库。
 
-题库与登录态、配置分开保存，重置实例不会删除题库。
+从 v1.0.4 或更早版本升级时，`files/banks/shared_answerBank.json` 和
+`files/banks/shared_bankNotes.json` 会自动迁入 SQLite。迁移前原文件会复制到
+`files/banks/migrations/<时间>/`，原 JSON 不会删除；迁移失败时事务回滚，下次打开会重试。
+
+题库与登录态、配置分开保存，重置实例不会删除题库。导入支持 App/网页导出 JSON、
+平铺 JSON、数组和 CSV；导出继续生成 `yzj-bank-export/v1` 兼容格式。
 
 ## 日志模式
 
@@ -188,7 +193,7 @@
 ## 当前限制
 
 - 仍处于测试阶段，部分设备、Android 版本和 WebView 版本可能有兼容问题。
-- 当前内置答题脚本不是仓库里最新的独立脚本版本。
+- Android 与电脑浏览器使用各自的原生存储引擎（SQLite / IndexedDB），通过 JSON 格式交换题库，不共享同一个数据库文件。
 - 同一设备开启多个实例会占用较多内存。
 - 后台定时器可能被系统限制。
 - 不保证所有题型、图片和平台改版后的页面都能正常处理。

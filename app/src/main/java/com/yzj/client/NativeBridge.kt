@@ -9,6 +9,7 @@ import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -92,6 +93,115 @@ class NativeBridge(
             return
         }
         prefs.edit().putString(key(name), value).apply()
+    }
+
+    @JavascriptInterface
+    fun bankLookup(keysJson: String?, imageHash: String?, questionNo: Int): String? {
+        return bankCall<String?>("lookup", null) {
+            val keys = mutableListOf<String>()
+            val root = if (keysJson.isNullOrBlank()) JSONArray() else JSONObject(
+                "{\"keys\":$keysJson}"
+            ).optJSONArray("keys") ?: JSONArray()
+            for (i in 0 until root.length()) {
+                root.optString(i).takeIf { it.isNotBlank() }?.let(keys::add)
+            }
+            BankStore.lookup(
+                activity,
+                slot,
+                keys,
+                imageHash?.takeIf { it.isNotBlank() },
+                questionNo.takeIf { it > 0 }
+            )?.let { BankJson.lookupToJson(it).toString() }
+        }
+    }
+
+    @JavascriptInterface
+    fun bankPut(entryJson: String?): Boolean {
+        return bankCall("put", false) {
+            val entry = JSONObject(entryJson ?: "{}")
+                .optJSONObject("entry") ?: JSONObject(entryJson ?: "{}")
+            BankStore.put(activity, slot, BankEntry.fromJson(entry))
+        }
+    }
+
+    @JavascriptInterface
+    fun bankDelete(key: String?): Boolean {
+        return bankCall("delete", false) {
+            if (key.isNullOrBlank()) false else BankStore.delete(activity, slot, key)
+        }
+    }
+
+    @JavascriptInterface
+    fun bankCount(): Int = bankCall("count", 0) {
+        BankStore.count(activity, slot)
+    }
+
+    @JavascriptInterface
+    fun bankExport(): String = bankCall("export", "{}") {
+        val entries = BankStore.exportEntries(activity, slot)
+        val notes = BankStore.exportNotes(activity, slot)
+        JSONObject()
+            .put("storage", "sqlite")
+            .put("entries", BankJson.entriesArray(entries))
+            .put("notes", BankJson.notesArray(notes))
+            .put("count", entries.size)
+            .put("latestAt", entries.maxOfOrNull { it.updatedAt } ?: 0L)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun bankMerge(entriesJson: String?): String = bankCall("merge", "{}") {
+        val root = JSONObject("{\"entries\":${entriesJson ?: "[]"}}")
+        val array = root.optJSONArray("entries") ?: JSONArray()
+        BankJson.mergeToJson(BankStore.mergeData(
+            activity,
+            slot,
+            JSONObject().put("entries", array).toString()
+        )).toString()
+    }
+
+    @JavascriptInterface
+    fun bankStats(): String = bankCall("stats", "{}") {
+        BankJson.statsToJson(BankStore.stats(activity, slot)).toString()
+    }
+
+    @JavascriptInterface
+    fun bankRecent(limit: Int): String = bankCall("recent", "[]") {
+        BankJson.entriesArray(
+            BankStore.recent(activity, slot, limit)
+        ).toString()
+    }
+
+    @JavascriptInterface
+    fun bankPutNotes(notesJson: String?): Int = bankCall("putNotes", 0) {
+        val array = JSONObject("{\"notes\":${notesJson ?: "[]"}}")
+            .optJSONArray("notes") ?: JSONArray()
+        val notes = buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val type = item.opt("type")?.toString()?.toIntOrNull()
+                add(BankNote(
+                    key = item.optString("key"),
+                    question = item.optString("question", item.optString("q")),
+                    type = type,
+                    subject = item.optString("subject", item.optString("subj")),
+                    className = item.optString("class_name", item.optString("cls")),
+                    studentNo = item.optString("student_no", item.optString("stu")),
+                    studentName = item.optString("student_name", item.optString("who")),
+                    updatedAt = item.optLong(
+                        "updated_at",
+                        item.optLong("at", System.currentTimeMillis())
+                    )
+                ))
+            }
+        }
+        BankStore.putNotes(activity, slot, notes)
+    }
+
+    @JavascriptInterface
+    fun bankClear(): Boolean = bankCall("clear", false) {
+        BankStore.clear(activity, slot)
+        true
     }
 
     @JavascriptInterface
@@ -316,6 +426,18 @@ class NativeBridge(
         val path = url.path.orEmpty().take(90)
         url.host + path
     }.getOrDefault(raw.take(120))
+
+    private inline fun <T> bankCall(operation: String, fallback: T, block: () -> T): T {
+        return try {
+            block()
+        } catch (e: Exception) {
+            activity.appendLog(
+                "error",
+                "题库 $operation 失败：${e.javaClass.simpleName}: ${e.message.orEmpty()}"
+            )
+            fallback
+        }
+    }
 
     private fun readBinary(input: InputStream, limit: Int): ByteArray {
         val out = ByteArrayOutputStream()

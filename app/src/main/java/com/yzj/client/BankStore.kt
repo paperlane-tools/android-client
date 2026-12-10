@@ -5,113 +5,101 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.channels.FileChannel
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Compatibility facade for the web/CSV formats and the existing Android UI.
+ * The runtime source of truth is SQLite; JSON is only an import/export format
+ * and a migration source.
+ */
 object BankStore {
     private const val PREFS = "yzj_gm"
     private const val BANK = "answerBank"
     private const val NOTES = "bankNotes"
     private const val BANK_DIR = "banks"
-    private const val LOCK_FILE = ".bank-sync.lock"
+    private const val LOCK_FILE = ".bank-migration.lock"
     private val PROCESS_LOCK = Any()
 
     data class Parsed(
-        val bank: JSONObject,
-        val notes: JSONObject?,
+        val entries: List<BankEntry>,
+        val notes: List<BankNote>,
         val source: String
-    )
-
-    data class MergeResult(
-        val incoming: Int,
-        val added: Int,
-        val updated: Int,
-        val unchanged: Int,
-        val finalCount: Int
     )
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun count(context: Context, slot: Int): Int {
-        val raw = readValue(context, slot, BANK) ?: "{}"
-        return countEntries(runCatching { JSONObject(raw) }.getOrElse { JSONObject() })
+    private fun repository(context: Context, slot: Int): BankRepository {
+        ensureLegacyMigration(context, slot)
+        return SqliteBankRepository.get(context)
     }
 
-    private fun countEntries(bank: JSONObject): Int {
-        var n = 0
-        val it = bank.keys()
-        while (it.hasNext()) if (!isMetaKey(it.next())) n++
-        return n
-    }
-
-    private fun isMetaKey(key: String): Boolean =
-        key.startsWith("__") || key in setOf(
-            "schema", "slot", "exportedAt", "count", "latestAt",
-            "account", "stuId", "version", "app"
-        )
+    fun count(context: Context, slot: Int): Int =
+        repository(context, slot).count()
 
     fun exportJson(context: Context, slot: Int): JSONObject {
+        val repo = repository(context, slot)
         val out = JSONObject()
-        runCatching {
-            val bank = cleanBank(
-                JSONObject(readValue(context, slot, BANK) ?: "{}")
-            )
-            val notes = JSONObject(readValue(context, slot, NOTES) ?: "{}")
-            out.put("schema", "yzj-bank-export/v1")
-            out.put("slot", slot)
-            out.put("exportedAt", System.currentTimeMillis())
-            out.put("answerBank", bank)
-            out.put("bankNotes", notes)
-        }
+        out.put("schema", "yzj-bank-export/v1")
+        out.put("slot", slot)
+        out.put("exportedAt", System.currentTimeMillis())
+        out.put("answerBank", BankJson.entriesToJson(repo.exportAll()))
+        out.put("bankNotes", BankJson.notesToJson(repo.exportNotes()))
         return out
     }
 
-    /**
-     * Accepts web flat export, app wrapper, raw object, array, or CSV.
-     */
+    /** Accepts web flat export, app wrapper, raw object, array or CSV. */
     fun importData(context: Context, slot: Int, text: String): Parsed {
-        val parsed = parse(text.trim().removePrefix("\uFEFF"))
-        if (parsed.bank.length() == 0) error("没有解析到题库条目")
-        writeValue(context, slot, BANK, parsed.bank.toString())
-        if (parsed.notes != null) {
-            writeValue(context, slot, NOTES, parsed.notes.toString())
-        } else {
-            removeValue(context, slot, NOTES)
-        }
+        val parsed = parseImport(text)
+        ensureLegacyMigration(context, slot)
+        SqliteBankRepository.get(context).replaceAll(parsed.entries, parsed.notes)
         return parsed
     }
 
-    fun previewMerge(context: Context, slot: Int, text: String): MergeResult {
+    fun previewMerge(context: Context, slot: Int, text: String): BankMergeResult {
         val parsed = parseImport(text)
-        ensureSharedInitialized(context)
-        val current = JSONObject(readSharedValue(context, BANK) ?: "{}")
-        return mergeInto(current, parsed.bank).second
+        val repo = repository(context, slot)
+        val current = repo.exportAll().associateBy { it.key }
+        var added = 0
+        var updated = 0
+        var unchanged = 0
+        for (entry in parsed.entries) {
+            val previous = current[entry.key]
+            when {
+                previous == null -> added += 1
+                previous.answer == entry.answer &&
+                    previous.question == entry.question &&
+                    previous.type == entry.type &&
+                    previous.subject == entry.subject &&
+                    previous.className == entry.className &&
+                    previous.studentNo == entry.studentNo &&
+                    previous.studentName == entry.studentName &&
+                    previous.source == entry.source -> unchanged += 1
+                entry.updatedAt >= previous.updatedAt -> updated += 1
+                else -> unchanged += 1
+            }
+        }
+        return BankMergeResult(
+            parsed.entries.size,
+            added,
+            updated,
+            unchanged,
+            current.size + added
+        )
     }
 
-    fun mergeData(context: Context, slot: Int, text: String): MergeResult {
+    fun mergeData(context: Context, slot: Int, text: String): BankMergeResult {
         val parsed = parseImport(text)
-        ensureSharedInitialized(context)
-        return withFileLock(context) {
-            val currentBank = JSONObject(readSharedValue(context, BANK) ?: "{}")
-            val currentNotes = JSONObject(readSharedValue(context, NOTES) ?: "{}")
-            val (mergedBank, result) = mergeInto(currentBank, parsed.bank)
-            replaceFile(sharedDataFile(context, BANK), mergedBank.toString())
-            if (parsed.notes != null) {
-                val (mergedNotes, _) = mergeInto(currentNotes, parsed.notes)
-                replaceFile(sharedDataFile(context, NOTES), mergedNotes.toString())
-            }
-            result
-        }
+        val repo = repository(context, slot)
+        repo.putNotes(parsed.notes)
+        return repo.merge(parsed.entries)
     }
 
     fun clear(context: Context, slot: Int) {
-        removeValue(context, slot, BANK)
-        removeValue(context, slot, NOTES)
+        repository(context, slot).clear()
     }
 
     fun summary(context: Context, slot: Int): String {
@@ -119,28 +107,60 @@ object BankStore {
         return if (n == 0) "共享题库为空" else "共享题库 $n 条"
     }
 
+    fun lookup(
+        context: Context,
+        slot: Int,
+        keys: List<String>,
+        imageHash: String?,
+        questionNo: Int?
+    ): BankLookup? = repository(context, slot).lookup(keys, imageHash, questionNo)
+
+    fun put(context: Context, slot: Int, entry: BankEntry): Boolean =
+        repository(context, slot).put(entry)
+
+    fun delete(context: Context, slot: Int, key: String): Boolean =
+        repository(context, slot).delete(key)
+
+    fun exportEntries(context: Context, slot: Int): List<BankEntry> =
+        repository(context, slot).exportAll()
+
+    fun exportNotes(context: Context, slot: Int): List<BankNote> =
+        repository(context, slot).exportNotes()
+
+    fun putNotes(context: Context, slot: Int, notes: List<BankNote>): Int =
+        repository(context, slot).putNotes(notes)
+
+    fun stats(context: Context, slot: Int): BankStats =
+        repository(context, slot).stats()
+
+    fun recent(context: Context, slot: Int, limit: Int): List<BankEntry> =
+        repository(context, slot).recent(limit)
+
     /**
-     * The quiz engine runs in an account process while imports happen in the
-     * main process. SharedPreferences can keep a stale per-process cache, so
-     * banks use app-private files that both processes can see immediately.
+     * Legacy GM bridge compatibility. New scripts use YzjBank directly and do
+     * not read or write the whole bank for each lookup.
      */
     internal fun readValue(context: Context, slot: Int, name: String): String? {
-        ensureSharedInitialized(context)
-        return readSharedValue(context, name)
-    }
-
-    internal fun writeValue(context: Context, slot: Int, name: String, value: String) {
-        withFileLock(context) {
-            replaceFile(sharedDataFile(context, name), value)
+        val repo = repository(context, slot)
+        return when (name) {
+            BANK -> BankJson.entriesToJson(repo.exportAll()).toString()
+            NOTES -> BankJson.notesToJson(repo.exportNotes()).toString()
+            else -> null
         }
     }
 
-    /**
-     * The userscript writes the complete bank object. Merge it with the shared
-     * file so two live instances cannot overwrite each other's new answers.
-     * A deletion is recognised only when this instance had previously seen the
-     * same entry; entries added by another instance meanwhile stay intact.
-     */
+    internal fun writeValue(context: Context, slot: Int, name: String, value: String) {
+        val repo = repository(context, slot)
+        when (name) {
+            BANK -> {
+                val parsed = parse(value)
+                repo.replaceAll(parsed.entries, parsed.notes)
+            }
+            NOTES -> repo.replaceAll(repo.exportAll(), parseNotes(value))
+            else -> error("unsupported bank field")
+        }
+    }
+
     internal fun mergeValue(
         context: Context,
         slot: Int,
@@ -148,26 +168,37 @@ object BankStore {
         incomingText: String,
         lastSeenText: String?
     ): String {
-        val incoming = JSONObject(incomingText)
-        ensureSharedInitialized(context)
-        return withFileLock(context) {
-            val current = runCatching {
-                JSONObject(readSharedValue(context, name).orEmpty().ifBlank { "{}" })
-            }.getOrElse { JSONObject() }
-            val lastSeen = lastSeenText?.let {
-                runCatching { JSONObject(it) }.getOrNull()
+        val repo = repository(context, slot)
+        if (name == NOTES) {
+            val existing = repo.exportNotes().associateBy { it.key }
+            val incoming = parseNotes(incomingText)
+            val lastSeen = lastSeenText?.let { parseNotes(it).map { n -> n.key }.toSet() }
+            if (lastSeen != null) {
+                val keys = incoming.map { it.key }.toSet()
+                for (key in existing.keys) {
+                    if (key !in keys && key in lastSeen) repo.delete(key)
+                }
             }
-            val merged = mergeEntries(current, incoming, lastSeen)
-            replaceFile(sharedDataFile(context, name), merged.toString())
-            merged.toString()
+            repo.putNotes(incoming)
+            return BankJson.notesToJson(repo.exportNotes()).toString()
         }
+        val incoming = parse(incomingText).entries
+        val lastSeen = lastSeenText?.let { parse(it).entries.map { e -> e.key }.toSet() }
+        if (lastSeen != null) {
+            val keys = incoming.map { it.key }.toSet()
+            for (key in lastSeen) if (key !in keys) repo.delete(key)
+        }
+        repo.merge(incoming)
+        return BankJson.entriesToJson(repo.exportAll()).toString()
     }
 
     internal fun removeValue(context: Context, slot: Int, name: String) {
-        // Keep an explicit empty shared object. Deleting the file would make
-        // the next launch treat old per-slot files as unmigrated and restore
-        // a bank that the user deliberately cleared.
-        writeValue(context, slot, name, "{}")
+        val repo = repository(context, slot)
+        if (name == BANK) {
+            repo.replaceAll(emptyList(), repo.exportNotes())
+        } else {
+            repo.replaceAll(repo.exportAll(), emptyList())
+        }
     }
 
     fun exportText(context: Context, slot: Int): String =
@@ -178,73 +209,110 @@ object BankStore {
         return "yzj-bank-shared-$stamp.json"
     }
 
-    private fun ensureSharedInitialized(context: Context) {
-        val bankFile = sharedDataFile(context, BANK)
-        val notesFile = sharedDataFile(context, NOTES)
-        if (bankFile.isFile && notesFile.isFile) return
-        withFileLock(context) {
-            val bankTarget = sharedDataFile(context, BANK)
-            val notesTarget = sharedDataFile(context, NOTES)
-            if (!bankTarget.isFile) {
-                replaceFile(bankTarget, migrateLegacy(context, BANK).toString())
-            }
-            if (!notesTarget.isFile) {
-                replaceFile(notesTarget, migrateLegacy(context, NOTES).toString())
+    private fun ensureLegacyMigration(context: Context, slot: Int) {
+        val repo = SqliteBankRepository.get(context)
+        if (repo.isLegacyMigrationComplete()) return
+        synchronized(PROCESS_LOCK) {
+            if (repo.isLegacyMigrationComplete()) return
+            val lockDir = bankDir(context)
+            if (!lockDir.isDirectory && !lockDir.mkdirs()) error("无法创建题库目录")
+            FileChannel.open(
+                File(lockDir, LOCK_FILE).toPath(),
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE
+            ).use { channel ->
+                channel.lock().use {
+                    if (repo.isLegacyMigrationComplete()) return
+                    try {
+                        val backup = backupLegacy(context)
+                        val bank = readLegacyObject(context, BANK)
+                        val notes = readLegacyObject(context, NOTES)
+                        val parsed = Parsed(
+                            entriesFromBank(bank, notes),
+                            notesFromObject(notes),
+                            "migration"
+                        )
+                        repo.replaceAllAndMarkLegacyMigration(parsed.entries, parsed.notes)
+                        AppLog.instance(
+                            context,
+                            slot,
+                            "INFO",
+                            "BankMigration",
+                            "旧 JSON 已迁入 SQLite：${parsed.entries.size} 条；" +
+                                "备份=${backup?.absolutePath ?: "无旧文件"}"
+                        )
+                    } catch (e: Exception) {
+                        AppLog.instance(
+                            context,
+                            slot,
+                            "ERROR",
+                            "BankMigration",
+                            "旧 JSON 迁移失败，保留原文件等待下次重试：${e.message}"
+                        )
+                        throw IllegalStateException("题库迁移失败：${e.message}", e)
+                    }
+                }
             }
         }
+    }
+
+    private fun backupLegacy(context: Context): File? {
+        val dir = bankDir(context)
+        val files = dir.listFiles()
+            ?.filter {
+                it.isFile && (
+                    it.name == "shared_$BANK.json" ||
+                        it.name == "shared_$NOTES.json" ||
+                        it.name.matches(Regex("^slot\\d+_(answerBank|bankNotes)\\.json$"))
+                    )
+            }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        if (files.isEmpty()) return null
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.CHINA).format(Date())
+        val target = File(dir, "migrations/$stamp")
+        if (!target.mkdirs()) error("无法创建迁移备份目录")
+        for (source in files) {
+            source.copyTo(File(target, source.name), overwrite = false)
+        }
+        File(target, "manifest.json").writeText(
+            JSONObject()
+                .put("createdAt", System.currentTimeMillis())
+                .put("reason", "legacy-json-to-sqlite-v1")
+                .put("files", JSONArray(files.map { it.name }))
+                .toString(2)
+        )
+        return target
+    }
+
+    private fun readLegacyObject(context: Context, name: String): JSONObject {
+        val shared = File(bankDir(context), "shared_$name.json")
+        if (shared.isFile) {
+            return runCatching { JSONObject(shared.readText()) }.getOrElse {
+                error("旧文件 ${shared.name} 格式损坏：${it.message}")
+            }
+        }
+        return migrateLegacy(context, name)
     }
 
     private fun migrateLegacy(context: Context, name: String): JSONObject {
         val merged = JSONObject()
         val pattern = Regex("^slot(\\d+)_${Regex.escape(name)}\\.json$")
-        val dir = bankDir(context)
         var foundSlotFile = false
-        dir.listFiles()?.sortedBy { it.name }?.forEach { file ->
-            val match = pattern.matchEntire(file.name) ?: return@forEach
-            match.groupValues[1].toIntOrNull() ?: return@forEach
+        bankDir(context).listFiles()?.sortedBy { it.name }?.forEach { file ->
+            if (!pattern.matches(file.name)) return@forEach
             foundSlotFile = true
-            val fileValue = runCatching { JSONObject(file.readText()) }.getOrNull()
-            if (fileValue != null) mergeNewer(merged, fileValue)
+            val value = runCatching { JSONObject(file.readText()) }.getOrElse {
+                error("旧文件 ${file.name} 格式损坏：${it.message}")
+            }
+            mergeNewer(merged, value)
         }
-        // File storage was introduced for the same canonical bank. Legacy
-        // SharedPreferences may be the older CSV import with different keys,
-        // so it is only a fallback when no per-slot bank file exists.
         if (foundSlotFile) return merged
         val prefPattern = Regex("^slot(\\d+):${Regex.escape(name)}$")
         prefs(context).all.forEach { (key, raw) ->
             if (!prefPattern.matches(key) || raw !is String || raw.isBlank()) return@forEach
-            val parsed = runCatching { JSONObject(raw) }.getOrNull()
-            if (parsed != null) mergeNewer(merged, parsed)
-        }
-        return merged
-    }
-
-    private fun mergeEntries(
-        current: JSONObject,
-        incoming: JSONObject,
-        lastSeen: JSONObject?
-    ): JSONObject {
-        val merged = JSONObject()
-        current.keys().forEach { key ->
-            current.optJSONObject(key)?.let { merged.put(key, it) }
-        }
-        if (lastSeen != null) {
-            current.keys().forEach { key ->
-                if (!incoming.has(key) && lastSeen.has(key)) {
-                    val currentAt = merged.optJSONObject(key)?.optLong("at", 0L) ?: 0L
-                    val seenAt = lastSeen.optJSONObject(key)?.optLong("at", 0L) ?: 0L
-                    if (currentAt <= seenAt) merged.remove(key)
-                }
-            }
-        }
-        incoming.keys().forEach { key ->
-            val next = incoming.optJSONObject(key) ?: return@forEach
-            val previous = merged.optJSONObject(key)
-            if (previous == null ||
-                next.optLong("at", 0L) >= previous.optLong("at", 0L)
-            ) {
-                merged.put(key, next)
-            }
+            val value = runCatching { JSONObject(raw) }.getOrNull() ?: return@forEach
+            mergeNewer(merged, value)
         }
         return merged
     }
@@ -261,97 +329,26 @@ object BankStore {
         }
     }
 
-    private fun readSharedValue(context: Context, name: String): String? =
-        sharedDataFile(context, name).takeIf { it.isFile }
-            ?.let { runCatching { it.readText() }.getOrNull() }
-
     private fun parseImport(text: String): Parsed {
         val parsed = parse(text.trim().removePrefix("\uFEFF"))
-        if (parsed.bank.length() == 0) error("没有解析到题库条目")
+        if (parsed.entries.isEmpty()) error("没有解析到题库条目")
         return parsed
     }
 
-    private fun mergeInto(
-        current: JSONObject,
-        incoming: JSONObject
-    ): Pair<JSONObject, MergeResult> {
-        val merged = JSONObject(current.toString())
-        var added = 0
-        var updated = 0
-        var unchanged = 0
-        var total = 0
-        incoming.keys().forEach { key ->
-            if (isMetaKey(key)) return@forEach
-            val next = incoming.optJSONObject(key) ?: return@forEach
-            total++
-            val previous = merged.optJSONObject(key)
-            when {
-                previous == null -> added++
-                previous.toString() == next.toString() -> unchanged++
-                else -> updated++
-            }
-            merged.put(key, next)
-        }
-        return merged to MergeResult(
-            incoming = total,
-            added = added,
-            updated = updated,
-            unchanged = unchanged,
-            finalCount = countEntries(merged)
-        )
-    }
-
-    private fun replaceFile(target: File, value: String) {
-        val dir = target.parentFile ?: error("题库目录无效")
-        if (!dir.isDirectory && !dir.mkdirs()) error("无法创建题库目录")
-        val tmp = File(target.absolutePath + ".tmp")
-        tmp.writeText(value)
-        runCatching {
-            Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
-        }.onFailure {
-            runCatching {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            }.onFailure {
-                target.writeText(value)
-                tmp.delete()
-            }
-        }
-    }
-
-    private fun <T> withFileLock(context: Context, block: () -> T): T =
-        synchronized(PROCESS_LOCK) {
-            val dir = bankDir(context)
-            if (!dir.isDirectory && !dir.mkdirs()) error("无法创建题库目录")
-            FileChannel.open(
-                File(dir, LOCK_FILE).toPath(),
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE
-            ).use { channel ->
-                channel.lock().use { block() }
-            }
-        }
-
-    private fun bankDir(context: Context): File = File(context.filesDir, BANK_DIR)
-
-    private fun sharedDataFile(context: Context, name: String): File {
-        require(name == BANK || name == NOTES) { "unsupported bank field" }
-        return File(bankDir(context), "shared_$name.json")
-    }
-
     private fun parse(text: String): Parsed {
-        if (text.isEmpty()) error("文件为空")
-        if (!text.startsWith("{") && !text.startsWith("[")) return parseCsv(text)
-        return if (text.startsWith("[")) {
-            Parsed(arrayToBank(JSONArray(text)), null, "array")
+        if (text.isEmpty() || text == "null") {
+            return Parsed(emptyList(), emptyList(), "empty")
+        }
+        val trimmed = text.trimStart()
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            return parseCsv(text)
+        }
+        return if (trimmed.startsWith("[")) {
+            Parsed(
+                entriesFromBank(arrayToBank(JSONArray(text)), JSONObject()),
+                emptyList(),
+                "array"
+            )
         } else {
             parseObjectRoot(JSONObject(text))
         }
@@ -361,6 +358,7 @@ object BankStore {
         val rootNotes = root.optJSONObject("bankNotes")
             ?: root.optJSONObject("notes")
             ?: root.optJSONObject("bank_notes")
+            ?: JSONObject()
         val wrappers = listOf("answerBank", "bank", "data", "entries", "items", "questions")
         for (name in wrappers) {
             when (val value = root.opt(name)) {
@@ -368,72 +366,150 @@ object BankStore {
                     val child = parseObjectRoot(value)
                     return child.copy(
                         source = "json:$name",
-                        notes = child.notes ?: rootNotes
+                        notes = child.notes.ifEmpty { notesFromObject(rootNotes) }
                     )
                 }
-                is JSONArray -> return Parsed(arrayToBank(value), null, "json:$name")
+                is JSONArray -> return Parsed(
+                    entriesFromBank(arrayToBank(value), rootNotes),
+                    notesFromObject(rootNotes),
+                    "json:$name"
+                )
             }
         }
-        return Parsed(cleanBank(root), rootNotes, "json")
+        val entries = entriesFromBank(root, rootNotes)
+        return Parsed(entries, notesFromObject(rootNotes), "json")
     }
 
-    private fun cleanBank(root: JSONObject): JSONObject {
-        val out = JSONObject()
-        var entries = 0
-        val it = root.keys()
-        while (it.hasNext()) {
-            val k = it.next()
-            if (isMetaKey(k)) continue
-            when (val v = root.opt(k)) {
-                is JSONObject -> {
-                    out.put(k, v); entries++
-                }
-                is String -> {
-                    out.put(k, JSONObject().put("a", v)); entries++
-                }
-                is Number, is Boolean -> {
-                    out.put(k, JSONObject().put("a", v.toString())); entries++
-                }
-                null, JSONObject.NULL -> Unit
-            }
-        }
-        // A single entry object imported directly.
-        if (entries == 0 && (root.has("a") || root.has("answer"))) {
-            out.put("imported", root)
+    private fun entriesFromBank(root: JSONObject, notes: JSONObject): List<BankEntry> {
+        val out = mutableListOf<BankEntry>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (isMetaKey(key)) continue
+            val normalized = when (val value = root.opt(key)) {
+                is JSONObject -> value
+                is String, is Number, is Boolean -> JSONObject().put("a", value.toString())
+                else -> null
+            } ?: continue
+            val answer = firstNonEmpty(
+                normalized.optString("a"), normalized.optString("answer"),
+                normalized.optString("ans"), normalized.optString("value")
+            )
+            if (answer.isEmpty()) continue
+            val note = notes.optJSONObject(key) ?: JSONObject()
+            out += entryFromJson(key, normalized, note)
         }
         return out
     }
+
+    private fun entryFromJson(key: String, source: JSONObject, note: JSONObject): BankEntry {
+        val updated = firstLong(
+            source.optLong("updated_at", 0L),
+            source.optLong("updatedAt", 0L),
+            source.optLong("at", 0L),
+            note.optLong("at", 0L),
+            System.currentTimeMillis()
+        )
+        val created = firstLong(source.optLong("created_at", 0L), updated)
+        val type = when (val raw = source.opt("t") ?: source.opt("type") ?: note.opt("t")) {
+            null, JSONObject.NULL -> null
+            is Number -> raw.toInt()
+            else -> raw.toString().toIntOrNull()
+        }
+        val extra = JSONObject(source.toString())
+        setOf(
+            "a", "answer", "ans", "value", "q", "question", "t", "type",
+            "subj", "subject", "cls", "class_name", "stu", "student_no",
+            "who", "student_name", "src", "source", "at", "updated_at",
+            "updatedAt", "created_at"
+        ).forEach(extra::remove)
+        return BankEntry(
+            key = key,
+            answer = firstNonEmpty(
+                source.optString("a"), source.optString("answer"),
+                source.optString("ans"), source.optString("value")
+            ),
+            question = firstNonEmpty(
+                source.optString("q"), source.optString("question"),
+                note.optString("q"), note.optString("question")
+            ),
+            type = type,
+            subject = firstNonEmpty(
+                source.optString("subj"), source.optString("subject"), note.optString("subj")
+            ),
+            className = firstNonEmpty(
+                source.optString("cls"), source.optString("class_name"), note.optString("cls")
+            ),
+            studentNo = firstNonEmpty(
+                source.optString("stu"), source.optString("student_no"), note.optString("stu")
+            ),
+            studentName = firstNonEmpty(
+                source.optString("who"), source.optString("student_name"), note.optString("who")
+            ),
+            source = firstNonEmpty(
+                source.optString("src"), source.optString("source"), "import"
+            ),
+            createdAt = created,
+            updatedAt = updated,
+            extra = extra,
+            aliases = listOf(key)
+        )
+    }
+
+    private fun notesFromObject(root: JSONObject?): List<BankNote> {
+        if (root == null) return emptyList()
+        val out = mutableListOf<BankNote>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val item = root.optJSONObject(key) ?: continue
+            val type = when (val raw = item.opt("t") ?: item.opt("type")) {
+                null, JSONObject.NULL -> null
+                is Number -> raw.toInt()
+                else -> raw.toString().toIntOrNull()
+            }
+            out += BankNote(
+                key = key,
+                question = item.optString("q", item.optString("question")),
+                type = type,
+                subject = item.optString("subj", item.optString("subject")),
+                className = item.optString("cls", item.optString("class_name")),
+                studentNo = item.optString("stu", item.optString("student_no")),
+                studentName = item.optString("who", item.optString("student_name")),
+                updatedAt = item.optLong(
+                    "at",
+                    item.optLong("updated_at", System.currentTimeMillis())
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseNotes(text: String): List<BankNote> =
+        notesFromObject(runCatching { JSONObject(text) }.getOrNull())
 
     private fun arrayToBank(array: JSONArray): JSONObject {
         val out = JSONObject()
         for (i in 0 until array.length()) {
             when (val item = array.opt(i)) {
                 is JSONObject -> {
-                    val k = firstNonEmpty(
+                    val key = firstNonEmpty(
                         item.optString("key"), item.optString("k"),
                         item.optString("id"), item.optString("qid")
                     ).ifEmpty { "import:$i" }
-                    val entry = JSONObject()
-                    val keyNames = setOf("key", "k", "id", "qid")
-                    val answerNames = setOf("answer", "ans", "value")
-                    val fields = item.keys()
-                    while (fields.hasNext()) {
-                        val field = fields.next()
-                        if (field in keyNames || field in answerNames) continue
-                        copyIf(entry, item, field)
-                    }
+                    val entry = JSONObject(item.toString())
                     val answer = firstNonEmpty(
                         item.optString("a"), item.optString("answer"),
                         item.optString("ans"), item.optString("value")
                     )
                     if (answer.isNotEmpty()) entry.put("a", answer)
-                    if (entry.length() > 0) out.put(k, entry)
+                    if (entry.has("a")) out.put(key, entry)
                 }
                 is JSONArray -> {
-                    val k = item.optString(0, "import:$i")
-                    val a = item.optString(1, "")
-                    if (k.isNotEmpty() && a.isNotEmpty()) {
-                        out.put(k, JSONObject().put("a", a))
+                    val key = item.optString(0, "import:$i")
+                    val answer = item.optString(1, "")
+                    if (key.isNotEmpty() && answer.isNotEmpty()) {
+                        out.put(key, JSONObject().put("a", answer))
                     }
                 }
                 is String -> out.put("import:$i", JSONObject().put("a", item))
@@ -442,54 +518,49 @@ object BankStore {
         return out
     }
 
-    private fun copyIf(target: JSONObject, source: JSONObject, key: String) {
-        val value = source.opt(key)
-        if (value != null && value != JSONObject.NULL && value.toString().isNotEmpty()) {
-            target.put(key, value)
-        }
-    }
-
     private fun parseCsv(text: String): Parsed {
         val rows = csvRows(text)
         if (rows.isEmpty()) error("CSV 为空")
         val header = rows[0].map { it.trim().lowercase(Locale.ROOT) }
         fun idx(vararg names: String): Int {
-            for (n in names) {
-                val i = header.indexOf(n.lowercase(Locale.ROOT))
+            for (name in names) {
+                val i = header.indexOf(name.lowercase(Locale.ROOT))
                 if (i >= 0) return i
             }
             return -1
         }
         val keyIdx = idx("key", "k", "id", "qid")
-        val ansIdx = idx("答案", "answer", "a", "ans")
-        if (ansIdx < 0) error("CSV 没有答案列")
-        val qIdx = idx("题干", "question", "q")
-        val tIdx = idx("题型", "type", "t")
+        val answerIdx = idx("答案", "answer", "a", "ans")
+        if (answerIdx < 0) error("CSV 没有答案列")
+        val questionIdx = idx("题干", "question", "q")
+        val typeIdx = idx("题型", "type", "t")
         val atIdx = idx("写入时间", "time", "at", "timestamp")
-        val srcIdx = idx("来源", "source", "src")
+        val sourceIdx = idx("来源", "source", "src")
         val bank = JSONObject()
         var imported = 0
         for (r in 1 until rows.size) {
             val row = rows[r]
-            val answer = row.getOrNull(ansIdx)?.trim().orEmpty()
+            val answer = row.getOrNull(answerIdx)?.trim().orEmpty()
             if (answer.isEmpty()) continue
             val rawKey = if (keyIdx >= 0) row.getOrNull(keyIdx)?.trim().orEmpty() else ""
             val key = rawKey.ifEmpty { "csv:$r" }
             val entry = JSONObject().put("a", answer)
-            if (qIdx >= 0) row.getOrNull(qIdx)?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { entry.put("q", it) }
-            if (tIdx >= 0) row.getOrNull(tIdx)?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { entry.put("t", it) }
-            if (srcIdx >= 0) row.getOrNull(srcIdx)?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { entry.put("src", it) }
-            entry.put("at",
+            if (questionIdx >= 0) row.getOrNull(questionIdx)?.trim()
+                ?.takeIf { it.isNotEmpty() }?.let { entry.put("q", it) }
+            if (typeIdx >= 0) row.getOrNull(typeIdx)?.trim()
+                ?.takeIf { it.isNotEmpty() }?.let { entry.put("t", it) }
+            if (sourceIdx >= 0) row.getOrNull(sourceIdx)?.trim()
+                ?.takeIf { it.isNotEmpty() }?.let { entry.put("src", it) }
+            entry.put(
+                "at",
                 if (atIdx >= 0) parseTime(row.getOrNull(atIdx)?.trim().orEmpty())
-                else System.currentTimeMillis())
+                else System.currentTimeMillis()
+            )
             bank.put(key, entry)
-            imported++
+            imported += 1
         }
         if (imported == 0) error("CSV 没有可导入的答案行")
-        return Parsed(bank, null, "csv")
+        return Parsed(entriesFromBank(bank, JSONObject()), emptyList(), "csv")
     }
 
     private fun csvRows(text: String): List<List<String>> {
@@ -531,15 +602,26 @@ object BankStore {
             "yyyy/M/d H:mm:ss", "yyyy-MM-dd HH:mm:ss",
             "yyyy/M/d HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss"
         )
-        for (f in formats) {
+        for (format in formats) {
             runCatching {
-                return SimpleDateFormat(f, Locale.CHINA).parse(raw)?.time
+                return SimpleDateFormat(format, Locale.CHINA).parse(raw)?.time
                     ?: System.currentTimeMillis()
             }
         }
         return System.currentTimeMillis()
     }
 
+    private fun isMetaKey(key: String): Boolean =
+        key.startsWith("__") || key in setOf(
+            "schema", "slot", "exportedAt", "count", "latestAt",
+            "account", "stuId", "version", "app"
+        )
+
+    private fun firstLong(vararg values: Long): Long =
+        values.firstOrNull { it > 0L } ?: 0L
+
     private fun firstNonEmpty(vararg values: String): String =
         values.firstOrNull { it.isNotEmpty() } ?: ""
+
+    private fun bankDir(context: Context): File = File(context.filesDir, BANK_DIR)
 }

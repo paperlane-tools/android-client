@@ -335,7 +335,8 @@ abstract class AccountActivity : Activity() {
                 "JSON.stringify({quiz:(window.__yzj&&window.__yzj.VERSION)||null," +
                     "mat:(window.__yzjMat&&window.__yzjMat.VERSION)||null," +
                     "token:!!sessionStorage.getItem('reslibAuthtoken')," +
-                    "bank:Object.keys(GM_getValue('answerBank',{})||{}).length," +
+                    "bank:(window.YzjBank&&YzjBank.count)?YzjBank.count():" +
+                    "Object.keys(GM_getValue('answerBank',{})||{}).length," +
                     "href:location.href})"
             ) { value ->
                 Log.i(TAG, "injection result slot$accountSlot: $value")
@@ -853,7 +854,8 @@ abstract class AccountActivity : Activity() {
                 slot:slot,
                 prevSession:sessionStorage.getItem('yzj_probe'),
                 prevLocal:localStorage.getItem('yzj_probe'),
-                bank:Object.keys(GM_getValue('answerBank',{})||{}).length,
+                bank:(window.YzjBank&&YzjBank.count)?YzjBank.count():
+                  Object.keys(GM_getValue('answerBank',{})||{}).length,
                 provider:(window.__yzj&&window.__yzj.CFG&&window.__yzj.CFG.provider)||'',
                 model:(window.__yzj&&window.__yzj.CFG&&window.__yzj.CFG.model)||''
               };

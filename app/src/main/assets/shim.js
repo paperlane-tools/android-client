@@ -72,6 +72,69 @@
     }
   };
 
+  window.YzjBank = {
+    storage: "sqlite",
+    lookup: function (keys, imageHash, questionNo) {
+      var n = native();
+      if (!n || !n.bankLookup) return null;
+      var raw = n.bankLookup(JSON.stringify(keys || []), imageHash || "", Number(questionNo) || 0);
+      if (!raw) return null;
+      var hit = JSON.parse(raw);
+      return hit && hit.entry ? Object.assign({}, hit.entry.legacy || {}, hit.entry, {
+        key: hit.matchedKey || hit.entry.key,
+        a: hit.entry.answer,
+        near: hit.distance
+      }) : null;
+    },
+    put: function (entry) {
+      var n = native();
+      return !!(n && n.bankPut && n.bankPut(JSON.stringify(entry || {})));
+    },
+    delete: function (key) {
+      var n = native();
+      return !!(n && n.bankDelete && n.bankDelete(String(key || "")));
+    },
+    count: function () {
+      var n = native();
+      return n && n.bankCount ? Number(n.bankCount()) || 0 : 0;
+    },
+    exportAll: function () {
+      var n = native();
+      if (!n || !n.bankExport) return [];
+      var raw = JSON.parse(n.bankExport() || "{}");
+      return Array.isArray(raw.entries) ? raw.entries : [];
+    },
+    exportNotes: function () {
+      var n = native();
+      if (!n || !n.bankExport) return [];
+      var raw = JSON.parse(n.bankExport() || "{}");
+      return Array.isArray(raw.notes) ? raw.notes : [];
+    },
+    merge: function (entries) {
+      var n = native();
+      if (!n || !n.bankMerge) return null;
+      return JSON.parse(n.bankMerge(JSON.stringify(entries || [])) || "{}");
+    },
+    stats: function () {
+      var n = native();
+      if (!n || !n.bankStats) return {};
+      return JSON.parse(n.bankStats() || "{}");
+    },
+    recent: function (limit) {
+      var n = native();
+      if (!n || !n.bankRecent) return [];
+      return JSON.parse(n.bankRecent(Number(limit) || 30) || "[]");
+    },
+    putNotes: function (notes) {
+      var n = native();
+      return n && n.bankPutNotes ? Number(n.bankPutNotes(JSON.stringify(notes || []))) || 0 : 0;
+    },
+    clear: function () {
+      var n = native();
+      return !!(n && n.bankClear && n.bankClear());
+    }
+  };
+
   window.GM_getValue = function (k, dflt) {
     try {
       var n = native();

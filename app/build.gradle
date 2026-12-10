@@ -23,9 +23,10 @@ android {
         applicationId "com.yzj.client"
         minSdk 26
         targetSdk 34
-        versionCode 104
-        versionName "1.0.4"
+        versionCode 105
+        versionName "1.0.5"
         manifestPlaceholders = [controlPermission: "com.yzj.client.release.permission.CONTROL"]
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -62,6 +63,11 @@ android {
     kotlinOptions {
         jvmTarget = '17'
     }
+}
+
+dependencies {
+    androidTestImplementation "androidx.test:runner:1.6.2"
+    androidTestImplementation "androidx.test.ext:junit:1.2.1"
 }
 
 gradle.taskGraph.whenReady { graph ->
