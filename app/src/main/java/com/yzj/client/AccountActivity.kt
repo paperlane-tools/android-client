@@ -93,6 +93,7 @@ abstract class AccountActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         accountSlot = slot()
+        AppLog.instance(this, accountSlot, "INFO", "Account", "create")
         if (hasPendingReset()) preparePendingReset()
 
         val root = LinearLayout(this).apply {
@@ -256,6 +257,15 @@ abstract class AccountActivity : Activity() {
         view.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(cm: ConsoleMessage): Boolean {
                 Log.d(TAG, "slot$accountSlot console: ${cm.message()} @${cm.sourceId()}:${cm.lineNumber()}")
+                val logLevel = when (cm.messageLevel()) {
+                    ConsoleMessage.MessageLevel.ERROR -> "ERROR"
+                    ConsoleMessage.MessageLevel.WARNING -> "WARN"
+                    else -> "CONSOLE"
+                }
+                AppLog.webUi(
+                    this@AccountActivity, accountSlot, logLevel,
+                    cm.sourceId(), cm.lineNumber(), cm.message()
+                )
                 if (shouldKeepConsole(cm.message())) {
                     val level = when (cm.messageLevel()) {
                         ConsoleMessage.MessageLevel.ERROR -> "error"
@@ -989,6 +999,7 @@ abstract class AccountActivity : Activity() {
         if (isNoiseMessage(message)) return
         val cleaned = sanitizeLog(message) ?: return
         val normalized = normalizeLevel(level)
+        AppLog.instance(this, accountSlot, normalized, "Account", cleaned)
         val key = "$normalized|$cleaned"
         val now = System.currentTimeMillis()
         synchronized(recentLogKeys) {
@@ -1222,6 +1233,7 @@ abstract class AccountActivity : Activity() {
     }
 
     override fun onDestroy() {
+        AppLog.instance(this, accountSlot, "INFO", "Account", "destroy")
         uiHandler.removeCallbacks(statusTick)
         if (receiverRegistered) {
             runCatching { unregisterReceiver(controlReceiver) }

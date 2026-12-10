@@ -43,6 +43,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.app(this, "MainActivity", "create")
         val scroll = ScrollView(this).apply { setBackgroundColor(Ui.BG) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -111,7 +112,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        AppLog.app(this, "MainActivity", "resume")
         refreshStatus()
+    }
+
+    override fun onDestroy() {
+        AppLog.app(this, "MainActivity", "destroy")
+        super.onDestroy()
     }
 
     private fun batchBar(): View {
@@ -139,6 +146,14 @@ class MainActivity : Activity() {
         })
         row.addView(Ui.button(this, "导入配置", false).apply {
             setOnClickListener { importConfig() }
+        })
+        row.addView(Ui.button(this, "APP 日志", false).apply {
+            setOnClickListener {
+                LogDialog.showApp(this@MainActivity) { exportDiagnostics() }
+            }
+        })
+        row.addView(Ui.button(this, "导出诊断包", false).apply {
+            setOnClickListener { exportDiagnostics() }
         })
         val keep = Ui.button(this,
             if (SessionKeeper.isRunning) "停止会话保活" else "12h 会话保活", false)
@@ -261,6 +276,12 @@ class MainActivity : Activity() {
         addAction(actions2, "重置", false) { confirmReset(slot) }
         addAction(actions2, "停止", false) { sendControl(AccountActivity.ACTION_STOP, slot) }
         card.addView(actions2)
+        val actions3 = Ui.row(this)
+        addAction(actions3, "实例日志", false) {
+            LogDialog.showInstance(this@MainActivity, slot) { exportDiagnostics() }
+        }
+        addAction(actions3, "导出诊断包", false) { exportDiagnostics() }
+        card.addView(actions3)
         return card
     }
 
@@ -533,6 +554,15 @@ class MainActivity : Activity() {
         }, REQ_IMPORT_CONFIG)
     }
 
+    private fun exportDiagnostics() {
+        AppLog.event(this, "INFO", "Diagnostics", "选择诊断包导出位置")
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, DiagnosticsExporter.exportFileName())
+        }, REQ_EXPORT_DIAGNOSTICS)
+    }
+
     private fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
@@ -628,6 +658,27 @@ class MainActivity : Activity() {
                     toast("配置已导入并应用（API Key 需重新填写）")
                 }.onFailure { toast("配置导入失败：${it.message}") }
             }
+            REQ_EXPORT_DIAGNOSTICS -> {
+                toast("正在生成诊断压缩包…")
+                Thread {
+                    runCatching {
+                        contentResolver.openOutputStream(uri, "w")?.use { output ->
+                            DiagnosticsExporter.export(this, output)
+                        } ?: error("无法打开导出目标")
+                    }.onSuccess {
+                        runOnUiThread {
+                            AppLog.event(this, "INFO", "Diagnostics", "诊断包保存成功")
+                            toast("诊断压缩包已保存")
+                        }
+                    }.onFailure { error ->
+                        runOnUiThread {
+                            AppLog.event(this, "ERROR", "Diagnostics",
+                                "诊断包导出失败：${error.message}")
+                            toast("诊断包导出失败：${error.message}")
+                        }
+                    }
+                }.start()
+            }
         }
     }
 
@@ -654,5 +705,6 @@ class MainActivity : Activity() {
         private const val REQ_NOTIFICATIONS = 4104
         private const val REQ_EXPORT_BANK = 4105
         private const val REQ_MERGE_BANK = 4106
+        private const val REQ_EXPORT_DIAGNOSTICS = 4107
     }
 }

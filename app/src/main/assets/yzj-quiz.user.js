@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         易智教云课堂 · 自动作答助手
 // @namespace    yzj-js
-// @version      1.6.7
-// @description  在已登录的 csgmooc 页面上，一键把整套题交给 AI 判题并自动填入答案（支持文字/图片题、数学公式识别、单选/多选/判断/填空/连线，支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则）
+// @version      1.6.8
+// @description  在已登录的 csgmooc 页面上，一键把整套题交给 AI 判题并自动填入答案（支持文字/图片题、数学公式识别、单选/多选/判断/填空/连线/问答，支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则）
 // @author       yzj-js
 // @match        https://www.csgmooc.com/*
 // @grant        GM_getValue
@@ -17,7 +17,7 @@
 (function () {
   "use strict";
 
-const YZJ_VERSION = "1.6.7";
+const YZJ_VERSION = "1.6.8";
 
   // ------------------------------------------------ v1.4.0：题型与跳过规则
   /** 站点题型编号（取自站点自己的模板与 stud_add_test.min.js） */
@@ -27,9 +27,12 @@ const YZJ_VERSION = "1.6.7";
    * 支持作答的题型；其余一律整套跳过（不调 AI、不写、不交）。
    * v1.4.3 加连线(6)：站点口径是「左序号+右字母」用 # 连接，如 1A#2B#3C。
    */
-  const SUPPORTED_Q_TYPES = [Q_TYPE.SINGLE, Q_TYPE.MULTI, Q_TYPE.JUDGE, Q_TYPE.BLANK, Q_TYPE.LINE];
+  const SUPPORTED_Q_TYPES = [
+    Q_TYPE.SINGLE, Q_TYPE.MULTI, Q_TYPE.JUDGE,
+    Q_TYPE.BLANK, Q_TYPE.SUBJECTIVE, Q_TYPE.LINE
+  ];
   /** 作业/练习那套接口支持作答的题型（v1.4.1 加主观题：正文走 subResult） */
-  const HOMEWORK_Q_TYPES = SUPPORTED_Q_TYPES.concat([Q_TYPE.SUBJECTIVE]);
+  const HOMEWORK_Q_TYPES = SUPPORTED_Q_TYPES.slice();
   /** 填空答案分隔符（站点自己的口径，见 stud_add_test.min.js 的 .completions 拼接） */
   const BLANK_SEP = "#CSG#";
 
@@ -1320,7 +1323,7 @@ const YZJ_VERSION = "1.6.7";
       <div class="yzj-sec">跳过规则（默认开启）</div>
       <div class="yzj-check-row">
         <label class="yzj-check"><input id="yzj-skipen" type="checkbox" ${CFG.skipEnabled ? "checked" : ""}><span>命中规则的题目整套跳过</span></label>
-        ${info("命中后：不调用 AI、不写答案、不交卷、不计失败，日志里记为「跳过」。\n默认规则主要拦老师布置的开放题/上传题（如「本节课你学会了什么」「请将练习作业拍照上传」），避免 AI 瞎答。\n说明：作业/练习里的简答题（主观题）会作答并提交（站点没有「只保存不提交」的接口）；连线题也支持；代码题/排序题仍然整套跳过。")}
+        ${info("命中后：不调用 AI、不写答案、不交卷、不计失败，日志里记为「跳过」。\n默认规则主要拦老师布置的开放题/上传题（如「本节课你学会了什么」「请将练习作业拍照上传」），避免 AI 瞎答。\n说明：作业/练习和测验里的简答题（问答题）会作答；作业会提交（站点没有「只保存不提交」的接口），测验按普通题目保存；连线题也支持；代码题/排序题仍然整套跳过。")}
       </div>
       <div id="yzj-skipbox" style="display:none;border-left:3px solid #e3e8ef;padding-left:10px;margin:2px 0 4px">
       <div class="yzj-field">规则（一行一条）${info("默认按关键词匹配（忽略大小写与空格），题干或选项里出现就算命中。\n想用正则就写成 /关键词1|关键词2/ 这样一行。\n改完点下面的「保存」生效；「恢复默认」会立刻把内置规则写回。")}</div>
@@ -1809,9 +1812,10 @@ const YZJ_VERSION = "1.6.7";
    *   单选/判断 → 一个字母
    *   多选     → 全部正确选项字母、按选项顺序相连（站点口径：ABD，无分隔符）
    *   填空     → 各空用 #CSG# 连接（站点口径）
+   *   问答     → 富文本 HTML（站点问答题编辑器保存 innerHTML）
    * 不合法一律抛错：宁可不写，也不把错答案落库。
    */
-  function normalizeAnswer(q, raw, no) {
+  function normalizeAnswer(q, raw, no, opts = {}) {
     const tag = no ? `第${no}题` : "本题";
     const type = Number(q && q.type);
     const letters = optionLetters(q);
@@ -1850,6 +1854,12 @@ const YZJ_VERSION = "1.6.7";
       if (n && parts.length !== n) throw new Error(`${tag}（填空）有 ${n} 个空，模型给了 ${parts.length} 段`);
       if (parts.some((x) => !x)) throw new Error(`${tag}（填空）存在空答案`);
       return parts.join(BLANK_SEP);
+    }
+    if (type === Q_TYPE.SUBJECTIVE) {
+      const html = toHtmlAnswer(s, !!opts.preserveHtml);
+      if (!html) throw new Error(`${tag}（问答）作答内容为空`);
+      if (html.length > 19000) throw new Error(`${tag}（问答）超过站点 20000 字上限`);
+      return html;
     }
     if (type === Q_TYPE.LINE) {
       // 站点口径：左序号 + 右字母，用 # 连接（如 1A#2B#3C）；没配的项直接不出现
@@ -2543,8 +2553,10 @@ const YZJ_VERSION = "1.6.7";
       if (!hit) continue;
       let norm = "";
       try {
-        // 文字版：命中答案必须按该题题型合法（多选/填空同样校验），否则当作不可信
-        norm = typedOk ? normalizeAnswer(qs[i], hit.a, idx) : String(hit.a).toUpperCase();
+        // 文字版：命中答案必须按该题题型合法（多选/填空/问答同样校验），否则当作不可信
+        norm = typedOk
+          ? normalizeAnswer(qs[i], hit.a, idx, { preserveHtml: true })
+          : String(hit.a).toUpperCase();
       } catch (e) {
         logLine("warn", `题库命中第${idx}题但不可信（${e.message}），忽略该条`);
         continue;
@@ -2596,7 +2608,11 @@ const YZJ_VERSION = "1.6.7";
       for (let i = 0; i < qs.length; i += 1) {
         const n = i + 1;
         if (!byNo[n]) continue;                    // 判不了的题先放一边
-        try { byNo[n] = normalizeAnswer(qs[i], byNo[n], n); }
+        try {
+          byNo[n] = normalizeAnswer(qs[i], byNo[n], n, {
+            preserveHtml: sourceByNo[n] === "bank",
+          });
+        }
         catch (e) { invalid.push(e.message); }
       }
       if (invalid.length) throw new Error(invalid.slice(0, 5).join("；"));
@@ -2648,11 +2664,17 @@ const YZJ_VERSION = "1.6.7";
     };
   }
 
-  /** 简答正文 → 富文本 HTML（站点存的就是 UEditor 的 innerHTML） */
-  function toHtmlAnswer(text) {
-    const s = String(text === undefined || text === null ? "" : text).trim();
+  /** 问答正文 → 富文本 HTML（站点新版问答题编辑器保存正文 innerHTML） */
+  function toHtmlAnswer(text, preserveHtml = false) {
+    const s = String(text === undefined || text === null ? "" : text).trim()
+      .replace(/^```(?:html|markdown|md|text)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .replace(/^(?:答案|作答|答)\s*[:：]\s*/i, "")
+      .trim();
     if (!s) return "";
-    if (/^</.test(s)) return s;                       // 模型直接给了 HTML 就用原样
+    // 题库可能保存了站点原样 HTML；保留它，避免二次包裹。
+    // 模型新生成的正文一律转义成 <p>，不信任任意 HTML/脚本。
+    if (preserveHtml && /^<(?:p|div|ul|ol|li|br|strong|b|em|i|span)\b/i.test(s)) return s;
     return s.split(/\n+/).map((line) => line.trim()).filter(Boolean)
       .map((line) => `<p>${esc(line)}</p>`).join("");
   }
@@ -2726,7 +2748,9 @@ const YZJ_VERSION = "1.6.7";
                             isFatalAiError(why) ? "config" : "unjudgeable");
       }
     }
-    if (q.type === Q_TYPE.SUBJECTIVE) byNo[1] = toHtmlAnswer(byNo[1]);
+    if (q.type === Q_TYPE.SUBJECTIVE) {
+      byNo[1] = toHtmlAnswer(byNo[1], sourceByNo[1] === "bank");
+    }
     else byNo[1] = normalizeAnswer(q, byNo[1], 1);
     if (!byNo[1]) throw new SkipError("作答内容为空", "unjudgeable");
     bankNoteMany(keysByNo, [q], info);                 // v1.4.4：题干记进题库便签
@@ -2793,7 +2817,7 @@ const YZJ_VERSION = "1.6.7";
   }
 
   /**
-   * 不支持作答的题型（v1.4.0）：只有 单选/多选/判断/填空 能答，其余（主观/代码/连线/排序）一律整套跳过。
+   * 不支持作答的题型：单选/多选/判断/填空/问答/连线可答；代码/排序仍整套跳过。
    */
   function unsupportedTypes(qs) {
     return (qs || []).filter((q) => q.type !== undefined && q.type !== null

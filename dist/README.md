@@ -6,12 +6,12 @@ https://github.com/paperlane-tools/android-client/releases/latest
 
 | 版本 | 类型 | 说明 |
 |---|---|---|
-| `v1.0.3` | **release（正式签名）** | versionCode 103；release keystore 签名，`debuggable=false` |
+| `v1.0.4` | **release（正式签名）** | versionCode 104；release keystore 签名，`debuggable=false` |
 
 仓库源树不提交 APK。Release 资产包含：
 
-- `yzj-client-v1.0.3-release.apk`
-- `yzj-client-v1.0.3-release.apk.sha256`
+- `yzj-client-v1.0.4-release.apk`
+- `yzj-client-v1.0.4-release.apk.sha256`
 
 ## 本地构建正式包
 
@@ -46,5 +46,5 @@ app/build/outputs/apk/release/app-release.apk
 正式包包名是 `com.yzj.client`，可与旧的 `.debug` 验证包并存：
 
 ```powershell
-adb -s 127.0.0.1:16384 install -r yzj-client-v1.0.3-release.apk
+adb -s 127.0.0.1:16384 install -r yzj-client-v1.0.4-release.apk
 ```

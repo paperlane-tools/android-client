@@ -2,7 +2,7 @@
 
 把“刷题助手”和“资料助手”放进一个安卓 App，并提供多实例、扫码登录、日志模式和本地配置。
 
-> **状态：v0.8.0 测试版（半成品）**
+> **状态：v1.0.4 正式签名版**
 >
 > **适用平台：** 易智教云课堂（`csgmooc.com`）
 >
@@ -10,7 +10,7 @@
 
 - 下载：[Releases](https://github.com/paperlane-tools/android-client/releases)
 - 包名：`com.yzj.client`（debug 包为 `com.yzj.client.debug`）
-- 当前内置脚本：答题助手 `v1.6.2`、资料助手 `v1.3.1`
+- 当前内置脚本：答题助手 `v1.6.8`、资料助手 `v1.3.1`
 
 > 安卓版仍是测试项目。追求稳定时，请优先在电脑浏览器里使用
 > [quiz-helper](https://github.com/paperlane-tools/quiz-helper) 和
@@ -28,6 +28,26 @@
 - 登录态和 API Key 使用 Android Keystore 加密保存。
 - 支持 12 小时会话保活。
 - 支持停止、重置和批量启动实例。
+- 支持内嵌查看 App 日志和单实例日志。
+- 支持导出 ZIP 诊断包，包含 App、各实例 WebView 和两个脚本的日志。
+- 诊断包会附带设备型号、安卓版本、WebView、运行环境、屏幕、存储和网络信息。
+
+## 诊断日志
+
+主界面“APP 日志”查看全局日志；实例卡片“实例日志”查看当前实例。
+“导出诊断包”会生成 ZIP：
+
+- `manifest.json` 和 `device-info.json`：版本与设备环境。
+- `app/app.log`：App 主进程日志。
+- `instances/instance-N/app.log`：实例 App、会话和网络摘要。
+- `instances/instance-N/webview-console.log`：实例 WebView 控制台。
+- `instances/instance-N/quiz-script.log`：刷题脚本日志。
+- `instances/instance-N/materials-script.log`：资料脚本日志。
+- `instances/instance-N/status.json`：实例最后运行状态。
+- `android/logcat-yzj.txt`：与本 App 相关的 Android 系统日志。
+
+日志写入前会自动隐藏 token、Cookie 和 API Key。分享诊断包前仍建议检查账号姓名、
+学号等内容。
 
 ## 安装
 

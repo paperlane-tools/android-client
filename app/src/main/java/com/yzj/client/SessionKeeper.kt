@@ -37,6 +37,7 @@ class SessionKeeper : Service() {
         if (!running) {
             running = true
             startedAt = System.currentTimeMillis()
+            AppLog.app(this, "SessionKeeper", "start")
             startForeground(NOTIFICATION_ID, notification("12 小时会话保活已启动"))
             thread = Thread { loop() }.also { it.start() }
         }
@@ -67,6 +68,10 @@ class SessionKeeper : Service() {
                 status.put("sessionWindowStartedAt", startedAt)
                 StatusStore.write(this, slot, status)
                 if (result == 200) ok++ else if (result == 401 || result == 203) expired++
+                AppLog.app(
+                    this, "SessionKeeper",
+                    "slot=${slot + 1} probe=$result sessionOk=${result == 200}"
+                )
             }
             notify("会话保活：正常 $ok，需重登 $expired（每 10 分钟检查）")
             var slept = 0L
@@ -76,6 +81,7 @@ class SessionKeeper : Service() {
             }
         }
         running = false
+        AppLog.app(this, "SessionKeeper", "stop")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
