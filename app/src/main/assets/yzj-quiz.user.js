@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         易智教云课堂 · 自动作答助手
 // @namespace    yzj-js
-// @version      1.6.9
-// @description  在已登录的 csgmooc 页面上，一键把整套题交给 AI 判题并自动填入答案（支持文字/图片题、数学公式识别、单选/多选/判断/填空/连线/问答，支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则）
+// @version      2.0
+// @description  在已登录的 csgmooc 页面上自动作答与浏览资料：支持文字/图片题、单选/多选/判断/填空/连线/排序/问答、单元评价 AI 作答；支持资料批量浏览、节拍上报、续跑/停止与日志；支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则
 // @author       yzj-js
 // @match        https://www.csgmooc.com/*
 // @grant        GM_getValue
@@ -17,7 +17,7 @@
 (function () {
   "use strict";
 
-const YZJ_VERSION = "1.6.9";
+const YZJ_VERSION = "2.0";
 
   // ------------------------------------------------ v1.4.0：题型与跳过规则
   /** 站点题型编号（取自站点自己的模板与 stud_add_test.min.js） */
@@ -1175,7 +1175,10 @@ const YZJ_VERSION = "1.6.9";
     panelEl.innerHTML = `<h3><span>${title}</span><span class="yzj-ver">v${YZJ_VERSION}</span>
         <span class="yzj-btn gray sm" data-act="close">收起</span></h3>
       <div class="yzj-nav">
+        <span class="yzj-btn gray sm" data-act="task-answer">任务答题</span>
         <span class="yzj-btn gray sm" data-act="bank">题库</span>
+        <span class="yzj-btn gray sm" data-act="unit-eval">单元评测</span>
+        <span class="yzj-btn gray sm" data-act="materials">资料</span>
         <span class="yzj-btn gray sm" data-act="log">日志</span>
         <span class="yzj-btn gray sm" data-act="history">历史</span>
         <span class="yzj-btn gray sm" data-act="settings">设置</span>
@@ -1184,7 +1187,7 @@ const YZJ_VERSION = "1.6.9";
         <div class="yzj-setup" style="display:none;background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:8px;margin-bottom:8px">
           ⚠️ 还没填 API Key，点这里 <span class="yzj-btn sm" data-act="settings2">去设置</span>
         </div>
-        <div class="yzj-log">就绪。任务列表页：点卡片上的「AI 自动作答」；答题页：点右下角「AI 用本页作答」。</div>
+        <div class="yzj-log">就绪。任务答题请点上方「任务答题」；单元评测请点上方「单元评测」；资料自动浏览请点上方「资料」。</div>
       </div>`;
     document.body.appendChild(panelEl);
     const closeBtn = panelEl.querySelector('[data-act="close"]');
@@ -1193,7 +1196,10 @@ const YZJ_VERSION = "1.6.9";
     panelEl.querySelector('[data-act="settings"]').onclick = openSettings;
     panelEl.querySelector('[data-act="history"]').onclick = openHistory;
     panelEl.querySelector('[data-act="log"]').onclick = openLog;
+    panelEl.querySelector('[data-act="task-answer"]').onclick = () => openTaskAnswer();
     panelEl.querySelector('[data-act="bank"]').onclick = openBank;
+    panelEl.querySelector('[data-act="unit-eval"]').onclick = () => openUnitEvaluation();
+    panelEl.querySelector('[data-act="materials"]').onclick = () => MaterialsModule.openDialog();
     panelEl.querySelector('[data-act="settings2"]').onclick = openSettings;
     if (onTaskPage()) panelBatchBar();
     refreshSetupHint();
@@ -1284,7 +1290,7 @@ const YZJ_VERSION = "1.6.9";
 
       <div class="yzj-sec">交卷行为</div>
       <div class="yzj-grid">
-        <div class="yzj-check-row"><label class="yzj-check"><input id="yzj-auto" type="checkbox" ${CFG.autoFinalize ? "checked" : ""}><span>写入后自动交卷</span></label>${info("点任务上的「AI 自动作答」时，写完答案直接交卷；不勾只填答案，交卷你自己来。")}</div>
+        <div class="yzj-check-row"><label class="yzj-check"><input id="yzj-auto" type="checkbox" ${CFG.autoFinalize ? "checked" : ""}><span>写入后自动交卷</span></label>${info("在主面板点「任务答题」，写入后再点「写入并交卷」时生效；不勾只填答案，交卷你自己来。")}</div>
         <div class="yzj-check-row"><label class="yzj-check"><input id="yzj-tokens" type="checkbox" ${CFG.showTokens ? "checked" : ""}><span>显示 token 用量</span></label>${info("每次判题后显示这次用了多少 token，并在设置里累计，方便你估算花了多少钱。")}</div>
         <div id="yzj-finbox" style="display:none;grid-column:1/-1;border-left:3px solid #e3e8ef;padding-left:10px;margin:2px 0 4px">
         <div class="yzj-check-row"><label class="yzj-check"><input id="yzj-confirm" type="checkbox" ${CFG.confirmBeforeFinalize ? "checked" : ""}><span>交卷前再确认一次</span></label>${info("交卷前弹窗告诉你「服务器上已作答 N/N 题」，点确认才提交。无人值守模式下会自动忽略这个确认。")}</div>
@@ -1323,7 +1329,7 @@ const YZJ_VERSION = "1.6.9";
       <div class="yzj-sec">跳过规则（默认开启）</div>
       <div class="yzj-check-row">
         <label class="yzj-check"><input id="yzj-skipen" type="checkbox" ${CFG.skipEnabled ? "checked" : ""}><span>命中规则的题目整套跳过</span></label>
-        ${info("命中后：不调用 AI、不写答案、不交卷、不计失败，日志里记为「跳过」。\n默认规则主要拦老师布置的开放题/上传题（如「本节课你学会了什么」「请将练习作业拍照上传」），避免 AI 瞎答。\n说明：作业/练习和测验里的简答题（问答题）会作答；作业会提交（站点没有「只保存不提交」的接口），测验按普通题目保存；连线题也支持；代码题/排序题仍然整套跳过。")}
+        ${info("命中后：不调用 AI、不写答案、不交卷、不计失败，日志里记为「跳过」。\n默认规则主要拦老师布置的开放题/上传题（如「本节课你学会了什么」「请将练习作业拍照上传」），避免 AI 瞎答。\n说明：作业/练习里的简答题（主观题）会作答并提交（站点没有「只保存不提交」的接口）；连线题也支持；代码题/排序题仍然整套跳过。")}
       </div>
       <div id="yzj-skipbox" style="display:none;border-left:3px solid #e3e8ef;padding-left:10px;margin:2px 0 4px">
       <div class="yzj-field">规则（一行一条）${info("默认按关键词匹配（忽略大小写与空格），题干或选项里出现就算命中。\n想用正则就写成 /关键词1|关键词2/ 这样一行。\n改完点下面的「保存」生效；「恢复默认」会立刻把内置规则写回。")}</div>
@@ -1761,18 +1767,63 @@ const YZJ_VERSION = "1.6.9";
    * 作业只有一道"大题"：q_type=4 时是富文本正文，0/1/2/3 时 optionList 就是选项/空位。
    */
   function mapHomework(d) {
-    const list = d.optionList || [];
+    const src = d || {};
+    const list = Array.isArray(src.optionList) ? src.optionList : [];
+    const title = stripHtml(src.h_title || "");
+    const desc = stripHtml(src.h_desc || "");
+    const prompt = stripHtml(src.h_prompt || "");
+    const images = [];
+    const seen = new Set();
+    const addImage = (srcUrl) => {
+      const url = absoluteAssetUrl(srcUrl);
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      images.push(url);
+    };
+
+    // 题干正文、提示、题目附件里的图片都可能单独承载题目内容。
+    for (const html of [src.h_desc, src.h_prompt]) {
+      for (const url of extractImageUrls(html)) addImage(url);
+    }
+    for (const option of list) {
+      for (const html of [option && option.opDesc, option && option.op_desc,
+        option && option.option, option && option.description]) {
+        for (const url of extractImageUrls(html)) addImage(url);
+      }
+    }
+    for (const file of (Array.isArray(src.homeWorkFiles) ? src.homeWorkFiles : [])) {
+      if (Number(file && file.file_type) !== 0) continue;
+      const raw = String((file && (file.res_url || file.url || file.src)) || "").trim();
+      if (!raw) continue;
+      const server = String((file && file.imgServer) || src.imgServer || "").trim();
+      const joined = (/^(?:https?:)?\/\//i.test(raw) || /^(?:data|blob):/i.test(raw) || !server)
+        ? raw
+        : server.replace(/\/+$/, "") + "/" + raw.replace(/^\/+/, "");
+      addImage(joined);
+    }
+    // 当前就在旧作业页时，再用页面里已渲染的题干附件兜底。
+    if (isHomeworkPage() && typeof document !== "undefined") {
+      document.querySelectorAll("#tiganfujianPreview img, #worklist .topic-imgs img").forEach((img) => {
+        addImage(img.currentSrc || img.src || img.getAttribute("data-original") || "");
+      });
+    }
+
+    const stem = [];
+    for (const value of [title, desc]) {
+      if (value && !stem.includes(value)) stem.push(value);
+    }
     return {
-      id: d.tqid || null,
-      type: Number(d.q_type),
-      typeName: Q_TYPE_NAME[Number(d.q_type)] || `未知(${d.q_type})`,
-      desc: stripHtml(d.h_desc),
+      id: src.tqid || null,
+      type: Number(src.q_type),
+      typeName: Q_TYPE_NAME[Number(src.q_type)] || `未知(${src.q_type})`,
+      desc: stem.join("\n"),
+      images,
       options: list.map((o) => ({
-        letter: String(o.opNumber || o.number || "").toUpperCase(),
-        text: stripHtml(o.option || o.description || o.op_desc || ""),
+        letter: String((o && (o.opNumber || o.number)) || "").toUpperCase(),
+        text: stripHtml((o && (o.opDesc || o.op_desc || o.option || o.description)) || ""),
       })),
       blanks: list.length,
-      prompt: stripHtml(d.h_prompt || ""),
+      prompt,
       homework: true,
     };
   }
@@ -1789,7 +1840,7 @@ const YZJ_VERSION = "1.6.9";
   function questionPlainText(q) {
     if (!q) return "";
     const opts = (q.options || []).map((o) => o.text).join(" ");
-    return [q.desc, opts].filter(Boolean).join(" ");
+    return [q.desc, q.prompt, opts].filter(Boolean).join(" ");
   }
 
   /**
@@ -1802,6 +1853,7 @@ const YZJ_VERSION = "1.6.9";
   function hasSendableText(q) {
     if (!q) return false;
     if (q.desc && String(q.desc).trim().length > 2) return true;
+    if (q.prompt && String(q.prompt).trim().length > 2) return true;
     if (Number(q.type) === Q_TYPE.LINE) {
       return (q.left || []).length > 0 && (q.right || []).length > 0;
     }
@@ -1815,12 +1867,24 @@ const YZJ_VERSION = "1.6.9";
       .map((o) => String(o.letter || "").toUpperCase()).filter(Boolean);
   }
 
+  /** 题干里实际画出的空位标记数；部分旧题接口只返回一个 optionJson。 */
+  function visibleBlankCount(q) {
+    const text = String((q && q.desc) || "");
+    return (text.match(/_{2,}|＿{2,}|[（(]\s*[)）]/g) || []).length;
+  }
+
+  /** 站点只有一个输入框，但题干视觉上写了多个空（平台题目数据不一致）。 */
+  function isSingleInputMultiBlank(q) {
+    return Number(q && q.type) === Q_TYPE.BLANK
+      && (Number(q.blanks) || 1) === 1
+      && visibleBlankCount(q) > 1;
+  }
+
   /**
    * 按题型把模型输出归一化成能直接写进服务器的 answerStr（v1.4.0）：
    *   单选/判断 → 一个字母
    *   多选     → 全部正确选项字母、按选项顺序相连（站点口径：ABD，无分隔符）
    *   填空     → 各空用 #CSG# 连接（站点口径）
-   *   问答     → 富文本 HTML（站点问答题编辑器保存 innerHTML）
    * 不合法一律抛错：宁可不写，也不把错答案落库。
    */
   function normalizeAnswer(q, raw, no, opts = {}) {
@@ -1859,8 +1923,12 @@ const YZJ_VERSION = "1.6.9";
     if (type === Q_TYPE.BLANK) {
       const parts = s.split(BLANK_SEP).map((x) => x.trim());
       const n = Number(q.blanks) || 0;
-      if (n && parts.length !== n) throw new Error(`${tag}（填空）有 ${n} 个空，模型给了 ${parts.length} 段`);
       if (parts.some((x) => !x)) throw new Error(`${tag}（填空）存在空答案`);
+      if (n && parts.length !== n) {
+        // 题干有两个横线、但平台实际只给一个输入框：把多段合并成一个答案文本。
+        if (isSingleInputMultiBlank(q) && parts.length > 1) return parts.join("，");
+        throw new Error(`${tag}（填空）有 ${n} 个空，模型给了 ${parts.length} 段`);
+      }
       return parts.join(BLANK_SEP);
     }
     if (type === Q_TYPE.SUBJECTIVE) {
@@ -1906,12 +1974,19 @@ const YZJ_VERSION = "1.6.9";
       return "判断题：answer 是一个字母（以本题选项为准）";
     }
     if (type === Q_TYPE.BLANK) {
+      if (isSingleInputMultiBlank(q)) {
+        return "填空题：站点本题只有 1 个输入框。即使题干中看起来有多个空，也请把完整答案合并为一个答案文本，"
+          + `不要使用 ${BLANK_SEP}，不要拆成多段`;
+      }
       return `填空题（共 ${Number(q.blanks) || 1} 个空）：answer 是各空答案按顺序用 ${BLANK_SEP} 连接，`
         + `例如 LISTEN${BLANK_SEP}ESTABLISHED；只有一个空时直接写答案文本`;
     }
     if (type === Q_TYPE.SUBJECTIVE) {
       return "简答题：answer 是一段中文作答内容（可用换行分段），先给结论再分点解释，"
         + "控制在 100~300 字；只写答案本身，不要写「答案：」这类前缀，也不要 Markdown 代码块";
+    }
+    if (type === Q_TYPE.SORT) {
+      return "排序题：把排序后的选项编号按顺序直接相连，不要分隔符，例如 3142；每个编号恰好出现一次";
     }
     if (type === Q_TYPE.LINE) {
       return "连线题：把左侧每一项配到正确的右侧选项上。answer 写成「左序号+右字母」的配对，"
@@ -1942,6 +2017,7 @@ const YZJ_VERSION = "1.6.9";
       const stem = q.desc || (Number(q.type) === Q_TYPE.LINE
         ? "（没有题干，内容在下面的左右两列）" : "（题干见随附图片）");
       const lines = [`第${offset + i + 1}题【${Q_TYPE_NAME[Number(q.type)] || "未知"}】：${stem}`];
+      if (q.prompt) lines.push(`    提示：${q.prompt}`);
       if (Number(q.type) === Q_TYPE.LINE && (q.left || []).length && (q.right || []).length) {
         // 连线题：左右两侧分开列，避免模型把它们当成一堆选项
         lines.push(`    左侧：${q.left.map((x) => `${x.no}. ${x.text}`).join("   ")}`);
@@ -2204,6 +2280,20 @@ const YZJ_VERSION = "1.6.9";
   }
 
   /**
+   * 教学资料和任务卡片共用 li.contentLi，但资料没有题目可作答。
+   * 站点资料模板会带 tasktype="8"，并渲染在 #materialTaskInfo 中；
+   * 某些页面版本没有 tasktype 时，用资料图标和“资料”提示兜底。
+   */
+  function isTeachingMaterialCard(card) {
+    if (!card || !card.getAttribute) return false;
+    if (String(card.getAttribute("tasktype") || "") === "8") return true;
+    if (card.closest && card.closest("#materialTaskInfo")) return true;
+    const icon = card.querySelector && card.querySelector(".taskImg.img-word");
+    const tip = card.querySelector && card.querySelector(".tooltips-inner");
+    return !!icon && !!tip && String(tip.textContent || "").trim() === "资料";
+  }
+
+  /**
    * v1.6.3：历史课堂里的教学活动使用 stud_teachTask.html，点“查看任务”后
    * 才跳到 spoc4 答题页。它和旧任务列表（li.contentLi）不是同一套 DOM。
    * 这段会把站点自己写进 sessionStorage 的班级/课程上下文一起保存下来。
@@ -2237,8 +2327,13 @@ const YZJ_VERSION = "1.6.9";
    */
   async function ensureTaskIds(info) {
     if (!info || !info.tmid) throw new Error("任务上下文缺少 tmid");
-    if (info.homeworkid) return info;
     if (!info.sclassid) throw new Error("没识别到班级 ID（sclassid）");
+    if (info.homeworkid) {
+      if (!info.tcid) throw new Error("没识别到课程 ID（tcid）");
+      if (!info.ttid) throw new Error("没识别到教师任务 ID（ttid）");
+      if (!info.submitId) throw new Error("没识别到作业提交 ID（submitId）");
+      return info;
+    }
     if (!info.submitId) {
       const qs = new URLSearchParams({ tmid: info.tmid, sclassid: info.sclassid });
       const r = await api("student/testvalidatedetail/getModuleStatusAndLastTime?" + qs.toString());
@@ -2252,6 +2347,24 @@ const YZJ_VERSION = "1.6.9";
     if (!info.tcid) throw new Error("没识别到课程 ID（tcid）");
     if (!info.submitId) throw new Error("任务尚未开始或服务器没有返回 submitId");
     return info;
+  }
+
+  const ANSWER_REFRESH_DELAY_MS = 1500;
+  let answerRefreshTimer = null;
+  /** 手动任务答题成功后刷新当前页，让任务状态和答题结果重新从服务器渲染。 */
+  function scheduleAnswerRefresh() {
+    if (answerRefreshTimer) return;
+    if (!onTestPage() && !onTaskPage() && !onCourseTaskPage()) {
+      say("答题完成（当前页面不自动刷新）。");
+      return;
+    }
+    answerRefreshTimer = setTimeout(() => {
+      answerRefreshTimer = null;
+      try { window.onbeforeunload = null; } catch { /* ignore */ }
+      location.reload();
+    }, ANSWER_REFRESH_DELAY_MS);
+    say(`答题完成，${ANSWER_REFRESH_DELAY_MS / 1000} 秒后自动刷新页面…`);
+    toast("答题完成，页面即将自动刷新…", 3000);
   }
 
   let busy = false;
@@ -2268,7 +2381,8 @@ const YZJ_VERSION = "1.6.9";
       if (choice === "cancel") { say("已取消，未写入。"); return; }
       if (judged.incomplete) say(`⚠ 有 ${judged.missing.length} 题判不了，这次不自动交卷（写入其余题目，空缺留给你补）`);
       const wantFinal = choice === "writeFinal" && !judged.incomplete;
-      await writeAnswers(info, judged.questions, judged.byNo, wantFinal, judged.keysByNo);
+      const wrote = await writeAnswers(info, judged.questions, judged.byNo, wantFinal, judged.keysByNo);
+      if (wrote && wrote.ok) scheduleAnswerRefresh();
     } catch (e) {
       if (e instanceof SkipError) {
         say(`已跳过：${e.reason}`);
@@ -2372,7 +2486,8 @@ const YZJ_VERSION = "1.6.9";
         toast(w.queued
           ? `「${info.title || info.name}」作业已排队：约 ${w.dueInMin} 分钟后自动提交`
           : `「${info.title || info.name}」作业已提交${w.confirmed ? "（已确认）" : ""}`, 9000);
-        return;
+        return { ok: !!w.ok, written: w.ok || 0, total: w.total || 1,
+          homework: true, queued: !!w.queued, confirmed: !!w.confirmed };
       }
       say("正在写入答案…");
       let ok = 0, skipped = 0;
@@ -2410,27 +2525,40 @@ const YZJ_VERSION = "1.6.9";
         } else {
           GM_setValue("pendingFinalize", { ...info, count: questions.length, at: Date.now() });
           say("接口交卷没成功 → 打开答题页用界面交卷…");
-          const li = document.querySelector(`li.contentLi[tmid="${info.tmid}"]`) || document.querySelectorAll("li.contentLi")[0];
+          const taskCards = [...document.querySelectorAll("li.contentLi")].filter((card) => !isTeachingMaterialCard(card));
+          const li = taskCards.find((card) => String(card.getAttribute("tmid")) === String(info.tmid)) || taskCards[0];
           if (li) li.click(); else say("没找到任务卡片，请在答题页手动交卷。");
         }
       } else {
         toast(`已写入 ${ok}/${questions.length} 题（没有交卷）`, 6000);
       }
+      return { ok: ok > 0, written: ok, total: questions.length };
     } catch (e) {
       say("写入失败：" + e.message);
       toast("写入失败：" + e.message, 8000);
+      return { ok: false, written: 0, total: questions.length, error: e };
     }
   }
 
   function decorateTaskCards() {
     const cards = document.querySelectorAll("li.contentLi");
     cards.forEach((card) => {
+      // 教学资料卡也使用 li.contentLi，但资料不是题目，不能注入 AI 作答按钮。
+      if (isTeachingMaterialCard(card)) {
+        card.querySelectorAll(".yzj-card").forEach((element) => element.remove());
+        return;
+      }
       if (card.querySelector(".yzj-card")) return;
       if (!card.style.position) card.style.position = "relative";
       const btn = document.createElement("span");
       btn.className = "yzj-btn yzj-card";
       btn.textContent = "AI 自动作答";
-      btn.onclick = (ev) => { ev.stopPropagation(); ev.preventDefault(); ensurePanel(); handleCard(card, btn); };
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        ensurePanel();
+        handleCard(card, btn);
+      };
       card.appendChild(btn);
     });
     return cards.length;
@@ -2450,10 +2578,19 @@ const YZJ_VERSION = "1.6.9";
       try {
         const h = await api(`student/grouptaskdetail/getHomeWork?tmid=${info.tmid}`
           + `&homeworkid=${info.homeworkid}&sclassid=${info.sclassid}`);
+        const code = Number(h && (h.errcode !== undefined ? h.errcode : h.code));
+        if (h && code && code !== 200) {
+          const why = h.errmsg || h.message || "服务器未返回作业内容";
+          logLine("warn", `读作业内容失败（${code} ${why}）`);
+          return { verdict: "skip", kind: "homework", reason: `读不到作业内容（${code} ${why}）` };
+        }
         d = (h && h.data) || {};
       } catch (e) {
         logLine("warn", "读作业内容失败：" + explainError(e));
         return { verdict: "skip", kind: "homework", reason: "读不到作业内容，需人工" };
+      }
+      if (!d || !Object.keys(d).length) {
+        return { verdict: "skip", kind: "homework", reason: "服务器没有返回作业内容，需人工" };
       }
       const text = [d && d.h_title, stripHtml(d && d.h_desc), stripHtml(d && d.h_prompt)]
         .filter(Boolean).join(" ");
@@ -2465,7 +2602,9 @@ const YZJ_VERSION = "1.6.9";
         return { verdict: "skip", kind: "homework", reason: `作业/练习（${q.typeName}），脚本暂不支持` };
       }
       if (q.type === Q_TYPE.SUBJECTIVE) {
-        if (!q.desc) return { verdict: "skip", kind: "homework", reason: "作业题干是空的，需人工" };
+        if (!hasSendableText(q) && !(q.images || []).length) {
+          return { verdict: "skip", kind: "homework", reason: "作业题干是空的，需人工" };
+        }
       } else if (!q.options.length) {
         return { verdict: "skip", kind: "homework", reason: `作业/练习（${q.typeName}）读不到选项，需人工` };
       }
@@ -2561,7 +2700,7 @@ const YZJ_VERSION = "1.6.9";
       if (!hit) continue;
       let norm = "";
       try {
-        // 文字版：命中答案必须按该题题型合法（多选/填空/问答同样校验），否则当作不可信
+        // 文字版：命中答案必须按该题题型合法（多选/填空同样校验），否则当作不可信
         norm = typedOk
           ? normalizeAnswer(qs[i], hit.a, idx, { preserveHtml: true })
           : String(hit.a).toUpperCase();
@@ -2610,7 +2749,8 @@ const YZJ_VERSION = "1.6.9";
       say(`题库全部命中（${questions.length} 题），这次不调用 AI`);
     }
 
-    // S6 + v1.4.0：文字版按题型校验并归一化（多选 ABD、填空 a#CSG#b）；不合法就整卷不写
+    // S6 + v1.4.0：文字版按题型校验并归一化（多选 ABD、填空 a#CSG#b）。
+    // 单题不合法只跳过该题，不能因为一道脏题把整卷的其他答案一起丢掉。
     if (typedOk) {
       const invalid = [];
       for (let i = 0; i < qs.length; i += 1) {
@@ -2621,9 +2761,16 @@ const YZJ_VERSION = "1.6.9";
             preserveHtml: sourceByNo[n] === "bank",
           });
         }
-        catch (e) { invalid.push(e.message); }
+        catch (e) {
+          invalid.push(e.message);
+          delete byNo[n];
+          if (!failedNos.includes(n)) failedNos.push(n);
+          logLine("warn", `${e.message}；本题留空，继续处理其他题目`);
+        }
       }
-      if (invalid.length) throw new Error(invalid.slice(0, 5).join("；"));
+      if (invalid.length) {
+        say(`⚠ 有 ${invalid.length} 题答案格式不合法，已留空这些题，继续写入其余题目`);
+      }
     } else {
       // 图片版：只认 A~J 的字母（多选就多个字母，最多 4 个，去重），挡住"unknown"这类噪声
       const invalid = [];
@@ -2672,7 +2819,7 @@ const YZJ_VERSION = "1.6.9";
     };
   }
 
-  /** 问答正文 → 富文本 HTML（站点新版问答题编辑器保存正文 innerHTML） */
+  /** 简答正文 → 富文本 HTML（站点存的就是 UEditor 的 innerHTML） */
   function toHtmlAnswer(text, preserveHtml = false) {
     const s = String(text === undefined || text === null ? "" : text).trim()
       .replace(/^```(?:html|markdown|md|text)?\s*/i, "")
@@ -2680,8 +2827,6 @@ const YZJ_VERSION = "1.6.9";
       .replace(/^(?:答案|作答|答)\s*[:：]\s*/i, "")
       .trim();
     if (!s) return "";
-    // 题库可能保存了站点原样 HTML；保留它，避免二次包裹。
-    // 模型新生成的正文一律转义成 <p>，不信任任意 HTML/脚本。
     if (preserveHtml && /^<(?:p|div|ul|ol|li|br|strong|b|em|i|span)\b/i.test(s)) return s;
     return s.split(/\n+/).map((line) => line.trim()).filter(Boolean)
       .map((line) => `<p>${esc(line)}</p>`).join("");
@@ -2745,7 +2890,7 @@ const YZJ_VERSION = "1.6.9";
     }
     if (!byNo[1]) {
       const r = await askAI({
-        imageUrls: [], questions: [q], count: 1,
+        imageUrls: q.images || [], questions: [q], count: 1,
         taskName: `${info.name} ${info.title}`, ranges: [[0, 1]],
       });
       const a = ((r && r.answers) || [])[0];
@@ -2825,7 +2970,7 @@ const YZJ_VERSION = "1.6.9";
   }
 
   /**
-   * 不支持作答的题型：单选/多选/判断/填空/问答/连线可答；代码/排序仍整套跳过。
+   * 不支持作答的题型（v1.4.0）：只有 单选/多选/判断/填空 能答，其余（主观/代码/连线/排序）一律整套跳过。
    */
   function unsupportedTypes(qs) {
     return (qs || []).filter((q) => q.type !== undefined && q.type !== null
@@ -2857,7 +3002,7 @@ const YZJ_VERSION = "1.6.9";
   async function batchAll() {
     const token = ++batchRunToken;
     const alive = () => token === batchRunToken;
-    const cards = [...document.querySelectorAll("li.contentLi")];
+    const cards = [...document.querySelectorAll("li.contentLi")].filter((card) => !isTeachingMaterialCard(card));
     if (!cards.length) { alert("没找到任务卡片"); return; }
     const doFinal = CFG.autoFinalize;
     const yes = await askConfirm(`批量作答 ${cards.length} 个任务？`,
@@ -2957,6 +3102,7 @@ const YZJ_VERSION = "1.6.9";
   }
 
   function onTaskPage() { return location.pathname.endsWith("stud_task.html"); }
+  function onCourseTaskPage() { return location.pathname.endsWith("stud_teachTask.html"); }
 
   let batchRunToken = 0;      // 批量作答的代际标记：递增即可让旧的那一轮退出
 
@@ -4192,7 +4338,7 @@ const YZJ_VERSION = "1.6.9";
       // 等任务列表渲染
       let cards = [];
       for (let i = 0; i < 30; i += 1) {
-        cards = [...document.querySelectorAll("li.contentLi")];
+        cards = [...document.querySelectorAll("li.contentLi")].filter((card) => !isTeachingMaterialCard(card));
         if (cards.length) break;
         await sleep(1000);
       }
@@ -4363,7 +4509,7 @@ const YZJ_VERSION = "1.6.9";
     const pending = GM_getValue("pendingFinalize", null);
     if (!pending || !pending.tmid) return;
     if (Date.now() - pending.at > 10 * 60 * 1000) { GM_setValue("pendingFinalize", null); return; }
-    if (!onTestPage()) return;
+    if (!onTestPage() || isHomeworkPage()) return;
     const expected = Number(pending.count) || 0;
     say(`检测到待交卷任务（${expected} 题），等待答题页就绪…`);
     const res = await finalizeNow(pending, expected);
@@ -4389,7 +4535,8 @@ const YZJ_VERSION = "1.6.9";
   }
 
   function onTestPage() {
-    return location.pathname.includes("/spoc4") || location.hash.includes("student-test");
+    return !isUnitEvaluationPage()
+      && (location.pathname.includes("/spoc4") || location.hash.includes("student-test") || isHomeworkPage());
   }
 
   /**
@@ -4824,6 +4971,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     document.addEventListener("click", (ev) => {
       const li = ev.target && ev.target.closest && ev.target.closest("li.contentLi");
       if (li) {
+        if (isTeachingMaterialCard(li)) return;
         const info = infoFromCard(li);
         if (info.tmid) GM_setValue("lastTask", { ...info, at: Date.now() });
         return;
@@ -4835,6 +4983,833 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
       GM_setValue("lastTask", { ...info, at: Date.now() });
       logLine("info", `已记录历史课堂任务：tmid=${info.tmid} tcid=${info.tcid || "-"} sclassid=${info.sclassid || "-"}`);
     }, true);
+  }
+
+  // ------------------------------------------------ v1.7.0：单元评价
+  /** 单元评价支持的题型（视听题 5 不支持，遇到即阻止整份提交） */
+  const UNIT_EVALUATION_Q_TYPES = [
+    Q_TYPE.SINGLE, Q_TYPE.MULTI, Q_TYPE.JUDGE, Q_TYPE.BLANK,
+    Q_TYPE.SUBJECTIVE, Q_TYPE.LINE, Q_TYPE.SORT,
+  ];
+  let unitEvaluationBusy = false;
+  let unitEvaluationState = null;
+  let pageActionTimer = null;
+  let pageActionStopTimer = null;
+  let pageRouteWatcherInstalled = false;
+  let lastHomeworkContextKey = "";
+
+  function isUnitEvaluationPage() {
+    return /student-course-target-answer/.test(location.hash);
+  }
+
+  function isHomeworkPage() {
+    return /\/spoc\/html\/stud_homework_particulars\.html$/i.test(String(location.pathname || ""));
+  }
+
+  /** 旧作业页把任务上下文放在 sessionStorage，页面本身没有 .answer-title。 */
+  function infoFromHomeworkPage() {
+    if (!isHomeworkPage()) return null;
+    const read = (key) => {
+      let raw = null;
+      try { raw = mySessionValue(key); } catch { raw = null; }
+      const value = raw === null || raw === undefined ? "" : String(raw).trim();
+      return value === "null" || value === "undefined" ? "" : value;
+    };
+    const titleEl = document.querySelector("#questionTitle");
+    const lineEl = document.querySelector("#worklist .question-title-line");
+    const pageTitle = String(
+      (titleEl && (titleEl.getAttribute("title") || titleEl.textContent))
+        || (lineEl && lineEl.textContent) || ""
+    ).replace(/^题目[：:]\s*/, "").trim();
+    const info = {
+      tmid: read("stu_teachtask:tmid"),
+      sclassid: read("stucalendar:sclassid"),
+      tcid: read("stu_teachtask:scid"),
+      ttid: read("indexpage:ttid"),
+      submitId: read("stusubmitid"),
+      homeworkid: read("hworkid"),
+      name: read("stu_teachtask:tmname") || read("stu_teachtask:scname"),
+      title: pageTitle,
+      taskStatus: read("taskstatuz"),
+      submitStatus: read("substatu"),
+      homework: true,
+    };
+    return info.tmid && info.homeworkid ? info : null;
+  }
+
+  function rememberHomeworkPageContext() {
+    if (!isHomeworkPage()) return null;
+    const current = infoFromHomeworkPage();
+    if (!current) return null;
+    const info = mergeTaskContext(current);
+    GM_setValue("lastTask", { ...info, at: Date.now() });
+    const key = [info.tmid, info.homeworkid, info.submitId, info.title].join("|");
+    if (key !== lastHomeworkContextKey) {
+      lastHomeworkContextKey = key;
+      logLine("info", `已识别旧作业页：tmid=${info.tmid} homeworkid=${info.homeworkid} submitId=${info.submitId || "-"}`);
+    }
+    return info;
+  }
+
+  function mySessionValue(key) {
+    try {
+      const custom = window.mySessionStorage;
+      if (custom && typeof custom.getItem === "function") {
+        const value = custom.getItem(key);
+        if (value !== null && value !== undefined) return value;
+      }
+    } catch { /* ignore */ }
+    try { return sessionStorage.getItem(key); } catch { return null; }
+  }
+
+  function readUnitEvaluationRouteQuery() {
+    try {
+      const app = document.querySelector("#app");
+      const vueApp = app && app.__vue_app__;
+      const router = vueApp && vueApp.config && vueApp.config.globalProperties
+        && vueApp.config.globalProperties.$router;
+      const current = router && router.currentRoute;
+      const route = current && current.value ? current.value : current;
+      if (route && route.query && Object.keys(route.query).length) return route.query;
+      const instance = vueApp && vueApp._instance;
+      const fallbackRoute = instance && instance.proxy && instance.proxy.$route;
+      if (fallbackRoute && fallbackRoute.query) return fallbackRoute.query;
+    } catch { /* ignore */ }
+    return {};
+  }
+
+  function unitQueryScalar(value) {
+    if (Array.isArray(value)) value = value[value.length - 1];
+    if (value === undefined || value === null) return "";
+    return String(value).trim();
+  }
+
+  function unitQueryPick(sources, keys) {
+    for (const source of sources) {
+      if (!source) continue;
+      for (const key of keys) {
+        const value = unitQueryScalar(source[key]);
+        if (value) return value;
+      }
+    }
+    return "";
+  }
+
+  /** 站点路由解密 e 后会把字段写回 query；这里只读 Vue Router，不自行解密。 */
+  function unitQueryFromResources() {
+    try {
+      const entries = performance.getEntriesByType("resource")
+        .filter((entry) => /\/student\/uniEvaluation\/getUnitTaskQuestion(?:\?|$)/.test(entry.name));
+      const hit = entries[entries.length - 1];
+      if (!hit) return {};
+      const params = new URL(hit.name).searchParams;
+      return {
+        stuClassId: params.get("stuClassId") || "",
+        id: params.get("utid") || params.get("utId") || "",
+        routeType: params.get("routeType") || "",
+      };
+    } catch { return {}; }
+  }
+
+  function buildUnitEvaluationContext(routeQuery, resourceQuery) {
+    const sources = [routeQuery || {}, resourceQuery || {}];
+    const stuClassId = unitQueryPick(sources, ["stuClassId", "stuClassid", "sclassid", "stuclassid"]);
+    const id = unitQueryPick(sources, ["id", "utId", "utid", "unitTaskId"]);
+    const unitSolutionId = unitQueryPick(sources, ["unitSolutionId", "usId", "usid", "solutionId"]);
+    const courseId = unitQueryPick(sources, ["courseId", "courseid"]);
+    const chapterId = unitQueryPick(sources, ["chapterId", "chapterid"]);
+    const gradeId = String(mySessionValue("indexpage:gid") || "").trim();
+    return {
+      stuClassId, id, unitSolutionId, courseId, chapterId, gradeId,
+      routeType: Number(unitQueryPick(sources, ["routeType", "routetype"]) || 1) || 1,
+      taskStatus: unitQueryPick(sources, ["taskStatus", "taskstatus"]),
+    };
+  }
+
+  async function getUnitEvaluationQuery(waitMs = 8000) {
+    const resourceQuery = unitQueryFromResources();
+    const required = [
+      ["stuClassId", "班级 ID"],
+      ["id", "单元任务 ID"],
+      ["unitSolutionId", "单元作答 ID"],
+      ["courseId", "课程 ID"],
+      ["chapterId", "章节 ID"],
+      ["gradeId", "年级 ID"],
+    ];
+    const deadline = Date.now() + Math.max(1000, waitMs);
+    let context = {};
+    while (Date.now() < deadline) {
+      context = buildUnitEvaluationContext(readUnitEvaluationRouteQuery(), resourceQuery);
+      if (!required.some(([key]) => !context[key])) return context;
+      await sleep(200);
+    }
+    const missing = required.filter(([key]) => !context[key]).map(([, label]) => label);
+    const queryKeys = Object.keys(readUnitEvaluationRouteQuery()).filter((key) => key !== "e").join("、") || "仅加密参数";
+    throw new Error(`没取到单元评价完整上下文，缺少：${missing.join("、")}（当前路由字段：${queryKeys}）。请从课程任务列表重新进入本页后刷新。`);
+  }
+
+  function unitApiCode(response) {
+    if (!response || typeof response !== "object" || Array.isArray(response)) return undefined;
+    const keys = ["code", "errcode", "errCode", "statusCode"];
+    for (const key of keys) {
+      if (response[key] !== undefined && response[key] !== null && response[key] !== "") return response[key];
+    }
+    return undefined;
+  }
+
+  function unitApiMessage(response) {
+    if (!response || typeof response !== "object") return String(response || "");
+    return String(response.errmsg || response.errMsg || response.message || response.msg || response.raw || "").trim();
+  }
+
+  function unitApiSucceeded(response) {
+    if (!response || typeof response !== "object") return false;
+    const code = unitApiCode(response);
+    if (code !== undefined) {
+      const text = String(code).trim().toLowerCase();
+      return Number(code) === 200 || text === "200" || text === "success" || text === "ok" || text === "true";
+    }
+    if (response.success !== undefined) return response.success === true || String(response.success).toLowerCase() === "true";
+    const status = response.status;
+    if (status !== undefined) {
+      const text = String(status).trim().toLowerCase();
+      if (["200", "success", "ok", "true"].includes(text)) return true;
+      if (["false", "error", "fail", "failed"].includes(text)) return false;
+    }
+    if (response.data !== undefined || response.result !== undefined || response.rows !== undefined) return true;
+    return response.raw === undefined && !response.errmsg && !response.message;
+  }
+
+  function unitApiAssert(response, label) {
+    if (!unitApiSucceeded(response)) {
+      const code = unitApiCode(response);
+      const message = unitApiMessage(response);
+      throw new Error(`${label}失败${code !== undefined ? `（${code}）` : ""}${message ? `：${message}` : ""}`);
+    }
+    if (response && response.data !== undefined) return response.data;
+    if (response && response.result !== undefined) return response.result;
+    if (response && response.rows !== undefined) return response.rows;
+    return response;
+  }
+
+  function unitStatusNumber(response) {
+    const payload = response && response.data !== undefined ? response.data
+      : (response && response.result !== undefined ? response.result : response);
+    const candidates = [payload];
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      candidates.push(payload.questionStatus, payload.status, payload.question_status, payload.taskStatus);
+    }
+    for (const value of candidates) {
+      if (value === undefined || value === null || value === "") continue;
+      const number = Number(value);
+      if (Number.isFinite(number)) return number;
+    }
+    return null;
+  }
+
+  function normalizeUnitEvaluationOptions(options) {
+    if (!Array.isArray(options)) return [];
+    return options.map((option) => {
+      if (!option || typeof option !== "object") return { number: "", option: String(option || "") };
+      return Object.assign({}, option, {
+        number: option.number !== undefined ? option.number : (option.opNumber !== undefined ? option.opNumber : ""),
+        option: option.option !== undefined ? option.option
+          : (option.op_desc !== undefined ? option.op_desc : (option.description || option.opDesc || "")),
+      });
+    });
+  }
+
+  async function loadUnitEvaluation() {
+    const context = await getUnitEvaluationQuery();
+    const statusQuery = new URLSearchParams({ stuClassId: context.stuClassId, utId: context.id }).toString();
+    const statusResponse = await api(`studentUnitPc/getStuQuestionStatus?${statusQuery}`);
+    unitApiAssert(statusResponse, "读取单元评价状态");
+    const status = unitStatusNumber(statusResponse);
+    if (status !== null && status !== 1) {
+      throw new Error(`当前单元评价不在作答状态（状态 ${status}），可能已提交。请先在站点中点击“重做”并进入新的作答页。`);
+    }
+
+    // 站点这个方法实际是 POST + application/x-www-form-urlencoded；
+    // 误发 JSON 时后端会返回 501「参数错误」。JSON 仅保留作旧网关兼容兜底。
+    const questionBody = {
+      stuClassId: context.stuClassId,
+      utid: context.id,
+      routeType: Number(context.routeType) || 1,
+    };
+    let response = await api("student/uniEvaluation/getUnitTaskQuestion", {
+      method: "POST",
+      form: true,
+      body: questionBody,
+    });
+    if (!unitApiSucceeded(response)) {
+      const firstMessage = unitApiMessage(response);
+      const fallback = await api("student/uniEvaluation/getUnitTaskQuestion", {
+        method: "POST",
+        body: questionBody,
+      });
+      if (unitApiSucceeded(fallback)) {
+        response = fallback;
+      } else if (!firstMessage && unitApiMessage(fallback)) {
+        response = fallback;
+      }
+      logLine("warn", `单元评价取题表单 POST 未成功${firstMessage ? `（${firstMessage}）` : ""}，已尝试 JSON POST 兜底。`);
+    }
+    const payload = unitApiAssert(response, "读取单元评价题目");
+    let groups = Array.isArray(payload) ? payload
+      : ((payload && (payload.unitQueList || payload.questionList || payload.questions)) || []);
+    if (!Array.isArray(groups)) groups = [];
+    if (groups.length && !Array.isArray(groups[0].questions)) groups = [{ q_type: groups[0].q_type, questions: groups }];
+
+    const questions = [];
+    let sequence = 0;
+    for (const group of groups) {
+      for (const sourceQuestion of ((group && group.questions) || [])) {
+        sequence += 1;
+        const questionType = Number(sourceQuestion.q_type !== undefined ? sourceQuestion.q_type : group.q_type);
+        if (questionType === Q_TYPE.CODE) {
+          throw new Error(`第 ${sequence} 题是视听题，当前版本暂不支持，已阻止提交整份单元评价。`);
+        }
+        if (!UNIT_EVALUATION_Q_TYPES.includes(questionType)) {
+          throw new Error(`第 ${sequence} 题题型 ${questionType} 暂不支持，已阻止提交整份单元评价。`);
+        }
+        const options = normalizeUnitEvaluationOptions(
+          sourceQuestion.optionJsons || sourceQuestion.options || sourceQuestion.optionList || []
+        );
+        const raw = Object.assign({}, sourceQuestion, {
+          q_type: questionType,
+          q_desc: sourceQuestion.q_desc !== undefined ? sourceQuestion.q_desc
+            : (sourceQuestion.qDesc !== undefined ? sourceQuestion.qDesc : (sourceQuestion.questionDesc || "")),
+          optionJsons: options,
+        });
+        if (raw.sqid === undefined || raw.sqid === null || raw.sqid === "") {
+          throw new Error(`第 ${sequence} 题缺少题目 ID，无法安全提交。`);
+        }
+        const mapped = mapQuestion(raw);
+        mapped.raw = raw;
+        mapped.sortItems = options.map((option) => ({
+          value: String(option.number === undefined || option.number === null ? "" : option.number).trim(),
+          text: stripHtml(option.option),
+        })).filter((item) => item.value !== "");
+        mapped.order = sequence;
+        questions.push(mapped);
+      }
+    }
+    if (!questions.length) throw new Error("接口没有返回可作答的单元评价题目。");
+    return { context, status, groups, questions };
+  }
+
+  function unitEvaluationAnswerText(question, answer) {
+    const type = Number(question.type);
+    const value = String(answer === undefined || answer === null ? "" : answer);
+    if (type === Q_TYPE.SINGLE || type === Q_TYPE.MULTI || type === Q_TYPE.JUDGE) {
+      const picked = value.toUpperCase().split("");
+      const optionText = (question.options || [])
+        .filter((option) => picked.includes(String(option.letter || "").toUpperCase()))
+        .map((option) => `${option.letter}. ${option.text}`).join("；");
+      return optionText ? `${value}（${optionText}）` : value;
+    }
+    if (type === Q_TYPE.BLANK) return value.split(BLANK_SEP).join(" ｜ ");
+    if (type === Q_TYPE.LINE) {
+      const left = new Map((question.left || []).map((item) => [String(item.no), item.text]));
+      const right = new Map((question.right || []).map((item) => [String(item.key).toUpperCase(), item.text]));
+      return value.split("#").map((part) => {
+        const match = /^(\d+)([A-Z]+)$/.exec(part) || [];
+        return match.length ? `${match[1]}.${left.get(match[1]) || "?"} → ${match[2]}.${right.get(match[2]) || "?"}` : part;
+      }).join("；");
+    }
+    if (type === Q_TYPE.SORT) {
+      const numbers = value.match(/\d+/g) || [];
+      return numbers.map((number) => {
+        const item = (question.sortItems || []).find((candidate) => candidate.value === number);
+        return item ? `${number}. ${item.text}` : number;
+      }).join(" → ");
+    }
+    if (type === Q_TYPE.SUBJECTIVE) return stripHtml(toHtmlAnswer(value));
+    return value;
+  }
+
+  /** 排序题：AI 可能回 1→3→4→2、1,3,4,2 或 3142；统一校验后按顺序直接相连。 */
+  function normalizeUnitEvaluationSort(question, raw, no) {
+    const tag = no ? `第${no}题` : "本题";
+    const s = String(raw === undefined || raw === null ? "" : raw).trim();
+    if (!s) throw new Error(`${tag}答案为空`);
+    const values = (question.sortItems || [])
+      .map((item) => String(item && item.value !== undefined ? item.value : "").trim())
+      .filter(Boolean);
+    if (!values.length) throw new Error(`${tag}（排序）缺少可排序的选项编号，未提交。`);
+    const expected = new Set(values);
+    let picked = [];
+    const tokens = s.match(/\d+/g) || [];
+    if (tokens.length === 1) {
+      const token = tokens[0];
+      if (expected.has(token)) {
+        picked = [token];
+      } else if ([...token].every((ch) => expected.has(ch))) {
+        picked = [...token];
+      } else {
+        picked = [token];
+      }
+    } else {
+      picked = tokens;
+    }
+    if (picked.length !== values.length) {
+      throw new Error(`${tag}（排序）应包含 ${values.length} 个编号，模型给了 ${picked.length} 个：${picked.join("")}`);
+    }
+    const seen = new Set();
+    for (const value of picked) {
+      if (!expected.has(value)) {
+        throw new Error(`${tag}（排序）出现不存在的编号 ${value}，本题只有 ${values.join("/")}`);
+      }
+      if (seen.has(value)) {
+        throw new Error(`${tag}（排序）编号 ${value} 重复出现`);
+      }
+      seen.add(value);
+    }
+    if (seen.size !== values.length) {
+      throw new Error(`${tag}（排序）漏掉了编号，本题应包含 ${values.join("/")}`);
+    }
+    return picked.join("");
+  }
+
+  function buildUnitEvaluationAnswers(questions, aiResult) {
+    const rawByNo = new Map();
+    for (const item of ((aiResult && aiResult.answers) || [])) {
+      const number = Number(item && item.no);
+      if (!Number.isFinite(number)) continue;
+      rawByNo.set(number, String(item.answer !== undefined && item.answer !== null ? item.answer : (item.letter || "")).trim());
+    }
+    const missing = [];
+    for (let index = 1; index <= questions.length; index += 1) {
+      if (!rawByNo.get(index)) missing.push(index);
+    }
+    if (missing.length) throw new Error(`AI 没有给出第 ${missing.join("、")} 题的答案，未提交。可再点一次重试。`);
+
+    const questAnswers = [];
+    const experAnswers = [];
+    const rows = [];
+    for (let index = 0; index < questions.length; index += 1) {
+      const question = questions[index];
+      const number = index + 1;
+      const type = Number(question.type);
+      const raw = rawByNo.get(number);
+      let normalized;
+      if (type === Q_TYPE.SUBJECTIVE) {
+        // 问答题走 experAnswers，正文由 toHtmlAnswer 转成站点需要的富文本。
+        normalized = String(raw === undefined || raw === null ? "" : raw).trim();
+        if (!normalized) throw new Error(`第${number}题（问答）答案为空，未提交。`);
+        experAnswers.push({ id: question.id, str: toHtmlAnswer(normalized) });
+      } else if (type === Q_TYPE.SORT) {
+        normalized = normalizeUnitEvaluationSort(question, raw, number);
+        questAnswers.push({ id: question.id, str: normalized });
+      } else {
+        normalized = normalizeAnswer(question, raw, number);
+        questAnswers.push({ id: question.id, str: String(normalized).replaceAll(",", "") });
+      }
+      rows.push({ no: number, question, answer: normalized });
+    }
+    return { questAnswers, experAnswers, rows };
+  }
+
+  function showUnitEvaluationPreview(result) {
+    return new Promise((resolve) => {
+      const mask = document.createElement("div");
+      mask.className = "yzj-mask";
+      const answerRows = result.rows.map((row) => {
+        let visible = unitEvaluationAnswerText(row.question, row.answer);
+        if (visible.length > 1200) visible = visible.slice(0, 1200) + "…";
+        return `<div style="padding:9px 0;border-bottom:1px dashed #e7ebf0">
+          <div style="font-weight:700;color:#1f3a5f">第 ${row.no} 题 · ${esc(row.question.typeName)}</div>
+          <div style="margin:3px 0 6px;color:#4d5966">${esc(row.question.desc || "（题干见图片或选项）")}</div>
+          <div style="background:#f3f8ff;border-left:3px solid #1f6feb;padding:7px 9px;border-radius:4px;white-space:pre-wrap;word-break:break-word">${esc(visible).replace(/\n/g, "<br>")}</div>
+        </div>`;
+      }).join("");
+      mask.innerHTML = `<div class="yzj-dialog" style="width:680px;max-width:calc(100vw - 32px)">
+        <h3 style="margin:0 0 8px;font-size:16px">确认提交单元评价？</h3>
+        <div class="yzj-tip" style="margin-bottom:8px">共 ${result.questions.length} 题。下面是本次将要提交的 AI 答案，请先核对；点击确认后才会真正提交。</div>
+        <div style="background:#fff7e6;border:1px solid #ffd591;border-radius:7px;padding:7px 9px;margin-bottom:9px;color:#8a5a00">
+          AI 答案可能出错；提交后能否修改取决于课程设置，请谨慎确认。
+        </div>
+        <div style="max-height:52vh;overflow:auto;border:1px solid #e2e7ed;border-radius:8px;padding:0 10px;background:#fff">${answerRows}</div>
+        <div style="text-align:right;margin-top:12px">
+          <button type="button" class="yzj-btn gray" data-a="cancel">取消</button>
+          <button type="button" class="yzj-btn red" data-a="confirm">确认提交单元评价</button>
+        </div>
+      </div>`;
+      document.body.appendChild(mask);
+      const finish = (value) => { mask.remove(); resolve(value); };
+      mask.querySelector('[data-a="cancel"]').onclick = () => finish(false);
+      mask.querySelector('[data-a="confirm"]').onclick = () => finish(true);
+      mask.querySelector('[data-a="confirm"]').focus();
+    });
+  }
+
+  async function submitUnitEvaluation(context, answers) {
+    const response = await api("student/uniEvaluation/V2/sumbitUnitTask", {
+      method: "POST",
+      body: {
+        sclassid: context.stuClassId,
+        utid: context.id,
+        routeType: Number(context.routeType) || 1,
+        questAnswers: JSON.stringify(answers.questAnswers),
+        experAnswers: JSON.stringify(answers.experAnswers),
+        usid: context.unitSolutionId,
+        gradeid: context.gradeId,
+        courseid: context.courseId,
+        chapterid: context.chapterId,
+      },
+    });
+    unitApiAssert(response, "提交单元评价");
+    return response;
+  }
+
+  function setUnitEvaluationButtonState(text, disabled) {
+    const button = document.querySelector('.yzj-panel [data-act="unit-eval"]');
+    if (!button) return;
+    button.textContent = text;
+    button.disabled = !!disabled;
+  }
+
+  /**
+   * 直接从当前 student-test 页面已经发出的资源请求还原任务上下文。
+   * student-test 的 URL 参数是加密的，但页面自己会请求：
+   *   getModuleStatusAndLastTime?tmid=...&sclassid=...
+   *   getquestionsum?tmid=...&scid=...
+   * 直接打开链接时也能用这两个请求识别当前试卷。
+   */
+  function taskContextFromPage() {
+    if (!onTestPage() || isHomeworkPage()) return null;
+    let tmid = "", sclassid = "", tcid = "", ttid = "";
+    let entries = [];
+    try { entries = performance.getEntriesByType("resource") || []; } catch { entries = []; }
+    for (const entry of entries) {
+      let url;
+      try { url = new URL(String(entry.name || ""), location.href); } catch { continue; }
+      if (/\/getModuleStatusAndLastTime$/i.test(url.pathname)) {
+        tmid ||= url.searchParams.get("tmid") || "";
+        sclassid ||= url.searchParams.get("sclassid") || "";
+        ttid ||= url.searchParams.get("ttid") || "";
+      } else if (/\/v2\/getquestionsum$/i.test(url.pathname)) {
+        tmid ||= url.searchParams.get("tmid") || "";
+        tcid ||= url.searchParams.get("scid") || "";
+      }
+    }
+    if (!tmid || !sclassid) return null;
+    return {
+      tmid, sclassid, tcid, ttid,
+      submitId: "",
+      homeworkid: "",
+      name: "当前测验",
+      title: "",
+      fromPage: true,
+    };
+  }
+
+  function recentSavedTask() {
+    const saved = GM_getValue("lastTask", null);
+    const validSaved = saved && saved.tmid && Number(saved.at)
+      && Date.now() - Number(saved.at) <= 30 * 60 * 1000 ? saved : null;
+    const fromPage = taskContextFromPage();
+    if (fromPage) {
+      const same = validSaved && String(validSaved.tmid) === String(fromPage.tmid);
+      return {
+        ...(same ? validSaved : {}),
+        ...fromPage,
+        name: (same && validSaved.name) || fromPage.name,
+        title: (same && validSaved.title) || fromPage.title,
+        at: Date.now(),
+      };
+    }
+    return validSaved;
+  }
+
+  /** 当前页上下文优先，缺失字段再用刚才点击任务卡留下的信息补齐。 */
+  function mergeTaskContext(info) {
+    const saved = recentSavedTask();
+    if (!saved || String(saved.tmid) !== String(info && info.tmid)) return info;
+    return {
+      ...saved,
+      ...info,
+      sclassid: info.sclassid || saved.sclassid || "",
+      tcid: info.tcid || saved.tcid || "",
+      ttid: info.ttid || saved.ttid || "",
+      submitId: info.submitId || saved.submitId || "",
+      homeworkid: info.homeworkid || saved.homeworkid || "",
+      name: info.name || saved.name || "",
+      title: info.title || saved.title || "",
+    };
+  }
+
+  function setTaskAnswerButtonState(text, disabled) {
+    const button = document.querySelector('.yzj-panel [data-act="task-answer"]');
+    if (!button) return;
+    button.textContent = text;
+    button.disabled = !!disabled;
+  }
+
+  function taskChoicesOnPage() {
+    const out = [];
+    const seen = new Set();
+    const add = (info) => {
+      const tmid = info && info.tmid ? String(info.tmid) : "";
+      if (!tmid || seen.has(tmid)) return;
+      seen.add(tmid);
+      out.push(info);
+    };
+    document.querySelectorAll("li.contentLi").forEach((card) => {
+      if (!isTeachingMaterialCard(card)) add(infoFromCard(card));
+    });
+    document.querySelectorAll(".lookTaskBottom").forEach((row) => add(infoFromCourseCard(row)));
+    return out;
+  }
+
+  function openTaskPicker(choices) {
+    if (!choices.length) return;
+    const mask = document.createElement("div");
+    mask.className = "yzj-mask";
+    const rows = choices.map((info, index) => {
+      const title = info.title || info.name || "未命名任务";
+      const kind = info.homeworkid ? "作业/练习" : (info.courseTask ? "历史课堂任务" : "测验");
+      const meta = [info.name && info.name !== title ? info.name : "", kind].filter(Boolean).join(" · ");
+      return `<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px dashed #e7ebf0">
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(title)}">${esc(title)}</div>
+          <div class="yzj-tip">${esc(meta)}</div>
+        </div>
+        <button type="button" class="yzj-btn sm" data-task-index="${index}">AI 作答</button>
+      </div>`;
+    }).join("");
+    mask.innerHTML = `<div class="yzj-dialog" style="width:560px;max-width:calc(100vw - 32px)">
+      <h3 style="margin:0 0 8px;font-size:16px">选择要作答的任务</h3>
+      <div class="yzj-tip" style="margin-bottom:8px">共 ${choices.length} 个任务。作答前仍会先显示 AI 判题预览，确认后才会写入。</div>
+      <div style="max-height:58vh;overflow:auto;border:1px solid #e2e7ed;border-radius:8px;padding:0 10px;background:#fff">${rows}</div>
+      <div style="text-align:right;margin-top:12px"><button type="button" class="yzj-btn gray" data-a="close">关闭</button></div>
+    </div>`;
+    document.body.appendChild(mask);
+    const close = () => mask.remove();
+    mask.querySelector('[data-a="close"]').onclick = close;
+    mask.addEventListener("click", (event) => { if (event.target === mask) close(); });
+    mask.querySelectorAll('[data-task-index]').forEach((button) => {
+      button.onclick = async () => {
+        const info = choices[Number(button.getAttribute("data-task-index"))];
+        if (!info) return;
+        button.disabled = true;
+        button.textContent = "处理中…";
+        close();
+        const p = ensurePanel();
+        p.style.display = "";
+        setTaskAnswerButtonState("AI 识别中…", true);
+        try {
+          await runForTask(info, null);
+        } finally {
+          setTaskAnswerButtonState("任务答题", false);
+        }
+      };
+    });
+  }
+
+  /** v1.10.0：任务答题入口统一到主助手面板。 */
+  async function openTaskAnswer() {
+    const p = ensurePanel();
+    p.style.display = "";
+    if (onTaskPage() || onCourseTaskPage()) {
+      if (onTaskPage()) panelBatchBar();
+      const choices = taskChoicesOnPage();
+      if (!choices.length) {
+        say("任务答题：暂未找到任务卡片，请等任务列表加载完成后再点一次。");
+        toast("暂未找到任务卡片，请稍后再试。", 6000);
+        return;
+      }
+      say(`任务答题：已读取 ${choices.length} 个任务，请选择要作答的任务；也可使用上方批量按钮。`);
+      openTaskPicker(choices);
+      return;
+    }
+    if (isHomeworkPage()) {
+      let info = infoFromHomeworkPage();
+      // 旧页面的 sessionStorage 由页面脚本在加载时写入，首次点得早时短暂等它就绪。
+      for (let i = 0; !info && i < 20; i += 1) {
+        await sleep(250);
+        info = infoFromHomeworkPage();
+      }
+      if (!info) {
+        say("任务答题：未读取到当前作业上下文，请刷新页面后再试。");
+        toast("未识别到当前作业，请刷新答题页后再试。", 7000);
+        return;
+      }
+      info = mergeTaskContext(info);
+      GM_setValue("lastTask", { ...info, at: Date.now() });
+      setTaskAnswerButtonState("AI 识别中…", true);
+      try {
+        await runForTask(info, null);
+      } finally {
+        setTaskAnswerButtonState("任务答题", false);
+      }
+      return;
+    }
+    if (onTestPage()) {
+      if (!document.querySelector(".answer-title")) {
+        say("任务答题：答题页尚未加载完成，请稍后再点一次。");
+        toast("答题页还在加载，请稍后再试。");
+        return;
+      }
+      const saved = recentSavedTask();
+      if (!saved) {
+        say("任务答题：没识别到当前题目所属任务，请回到任务列表点开这套题，再使用「任务答题」。");
+        toast("没识别到当前题目所属任务，请从任务列表点开这套题后再试。", 7000);
+        return;
+      }
+      setTaskAnswerButtonState("AI 识别中…", true);
+      try {
+        if (saved.fromPage) GM_setValue("lastTask", { ...saved, at: Date.now() });
+        await runForTask(saved, null);
+      } finally {
+        setTaskAnswerButtonState("任务答题", false);
+      }
+      return;
+    }
+    say("任务答题：请先打开「我的任务」列表或题目作答页，再点本面板的「任务答题」。");
+    toast("请先打开任务列表或题目作答页。", 6000);
+  }
+
+  /** v1.9.0：统一从主助手面板进入单元评测。 */
+  function openUnitEvaluation() {
+    const p = ensurePanel();
+    p.style.display = "";
+    if (!isUnitEvaluationPage()) {
+      say("单元评测：请先进入单元评价作答页，再从本面板点击「单元评测」。");
+      toast("请先打开单元评价作答页，再点「单元评测」。", 6000);
+      return;
+    }
+    return runUnitEvaluation();
+  }
+
+  async function runUnitEvaluation() {
+    if (!isUnitEvaluationPage()) {
+      toast("当前不是单元评价作答页。");
+      return;
+    }
+    if (unitEvaluationBusy) {
+      toast("单元评价正在处理中，请稍候。");
+      return;
+    }
+    if (!aiReady()) {
+      ensurePanel();
+      refreshSetupHint();
+      openSettings();
+      toast("请先填写并保存 AI 服务配置。", 6000);
+      return;
+    }
+
+    unitEvaluationBusy = true;
+    let submitted = false;
+    ensurePanel();
+    setUnitEvaluationButtonState("读取单元评价…", true);
+    try {
+      showProgress("读取单元评价题目…");
+      say("单元评价：正在读取题目、图片和提交上下文…");
+      const loaded = await loadUnitEvaluation();
+      hideProgress();
+      const hasImages = loaded.questions.some((question) => (question.images || []).length > 0);
+      say(`单元评价：已读取 ${loaded.questions.length} 题${hasImages ? "，含图片题" : ""}，开始调用 AI…`);
+      setUnitEvaluationButtonState("AI 正在作答…", true);
+
+      const aiResult = await askAI({
+        imageUrls: [],
+        imageGroups: hasImages ? loaded.questions.map((question) => question.images || []) : null,
+        questions: loaded.questions,
+        count: loaded.questions.length,
+        taskName: "单元评价",
+        ranges: [[0, loaded.questions.length]],
+      });
+      const answers = buildUnitEvaluationAnswers(loaded.questions, aiResult);
+      const result = Object.assign({}, loaded, answers);
+      unitEvaluationState = result;
+      setUnitEvaluationButtonState("等待确认…", true);
+      say(`单元评价：AI 已给出 ${answers.rows.length} 题答案，等待你预览确认。`);
+      const confirmed = await showUnitEvaluationPreview(result);
+      if (!confirmed) {
+        say("单元评价：已取消，未提交任何答案。");
+        toast("已取消，未提交单元评价。");
+        return;
+      }
+
+      showProgress("正在提交单元评价…");
+      setUnitEvaluationButtonState("正在提交…", true);
+      await submitUnitEvaluation(loaded.context, answers);
+      submitted = true;
+      hideProgress();
+      const summary = `提交成功：${answers.questAnswers.length} 道客观题、${answers.experAnswers.length} 道问答题。`;
+      say("单元评价：" + summary);
+      toast("单元评价提交成功！页面即将刷新。", 8000);
+      setUnitEvaluationButtonState("已提交", true);
+      setTimeout(() => {
+        try { window.onbeforeunload = null; } catch { /* ignore */ }
+        location.reload();
+      }, 1500);
+    } catch (e) {
+      hideProgress();
+      const message = e && e.message ? e.message : String(e);
+      logLine("error", "单元评价作答失败：" + message);
+      say((e instanceof CancelledError ? "单元评价：已取消。" : "单元评价失败：" + message));
+      if (!(e instanceof CancelledError)) toast("单元评价失败：" + message, 9000);
+    } finally {
+      if (!submitted) {
+        unitEvaluationBusy = false;
+        setUnitEvaluationButtonState("单元评测", false);
+      }
+    }
+  }
+
+  /** 兼容旧调试入口：清理旧版本遗留的页面悬浮按钮，统一使用主面板入口。 */
+  function addUnitEvaluationButton() {
+    document.querySelectorAll(".yzj-unit-eval-btn").forEach((element) => element.remove());
+    if (!unitEvaluationBusy) setUnitEvaluationButtonState("单元评测", false);
+  }
+
+  function clearPageActionPolling() {
+    if (pageActionTimer) { clearInterval(pageActionTimer); pageActionTimer = null; }
+    if (pageActionStopTimer) { clearTimeout(pageActionStopTimer); pageActionStopTimer = null; }
+  }
+
+  function setupPageActions() {
+    clearPageActionPolling();
+    addUnitEvaluationButton();
+
+    if (onTestPage() && document.querySelector(".answer-title")) {
+      addTestPageButton();
+    } else {
+      document.querySelectorAll(".yzj-testbtn").forEach((element) => element.remove());
+    }
+
+    if (onTaskPage()) {
+      decorateTaskCards();
+    } else {
+      document.querySelectorAll(".yzj-card").forEach((element) => element.remove());
+    }
+
+    if (!busy) setTaskAnswerButtonState("任务答题", false);
+  }
+
+  function installPageRouteWatcher() {
+    if (pageRouteWatcherInstalled) return;
+    pageRouteWatcherInstalled = true;
+    let lastHref = location.href;
+    let pending = null;
+    const sync = () => {
+      if (location.href === lastHref) return;
+      lastHref = location.href;
+      if (pending) clearTimeout(pending);
+      pending = setTimeout(() => {
+        pending = null;
+        setupPageActions();
+      }, 250);
+    };
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") sync();
+    });
+    // Vue Router 切页常走 history.pushState，不会触发 hashchange；轮询兜底。
+    setInterval(sync, 750);
   }
 
   /** 答题页上的按钮：直接用 AI 作答当前这套 */
@@ -4856,6 +5831,621 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     document.body.appendChild(btn);
   }
 
+  // ------------------------------------------------ v1.8.0：资料自动浏览（由独立资料助手整合）
+  const MaterialsModule = (() => {
+  const MAT_VERSION = YZJ_VERSION;
+    const API = "https://www.csgmooc.com/uni-gateway/jxapi2/";
+    const VIDEO_EXT = ["mp4", "mov", "avi", "flv", "rmvb", "wmv", "mpeg", "mkv", "f4v", "m4v", "rm", "3gp", "dat", "vob"];
+    const IMAGE_EXT = ["jpg", "jpeg", "png", "gif", "bmp", "webp"];
+
+    const CFG = {
+      get min() { return Math.max(1, Number(GM_getValue("matMin", 30)) || 30); },
+      get max() { return Math.max(1, Number(GM_getValue("matMax", 90)) || 90); },
+      // v1.1.0：上报节拍 & 资料之间的间隔——真实页面是每 10 秒报一次，别一秒内连发
+      get tick() { return Math.max(3, Number(GM_getValue("matTick", 10)) || 10); },
+      get gapMin() { return Math.max(0, Number(GM_getValue("matGapMin", 15))); },
+      get gapMax() { return Math.max(0, Number(GM_getValue("matGapMax", 45))); },
+    };
+
+    const token = () => sessionStorage.getItem("reslibAuthtoken") || "";
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const randInt = (a, b) => { const lo = Math.min(a, b), hi = Math.max(a, b); return lo + Math.floor(Math.random() * (hi - lo + 1)); };
+    const codeOf = (b) => (b && (b.errcode !== undefined ? b.errcode : b.code));
+    const extOf = (name) => { const m = /\.([A-Za-z0-9]+)$/.exec(String(name || "")); return m ? m[1].toLowerCase() : ""; };
+
+    // ---------------------------------------------------------------- 站点接口
+    async function api(path, { method = "GET", body, form = false } = {}) {
+      const headers = { authtoken: token() };
+      let payload;
+      if (body !== undefined) {
+        headers["Content-Type"] = form ? "application/x-www-form-urlencoded" : "application/json";
+        payload = form ? new URLSearchParams(body).toString() : JSON.stringify(body);
+      }
+      const t0 = Date.now();
+      try {
+        const res = await fetch(API + path, { method, headers, body: payload, credentials: "include" });
+        const text = await res.text();
+        logLine("api", `${method} ${path.slice(0, 70)} → ${res.status} (${Date.now() - t0}ms, ${text.length}B)`);
+        try { return JSON.parse(text); } catch { return { errcode: res.status, raw: text.slice(0, 200) }; }
+      } catch (e) {
+        logLine("error", `${method} ${path.slice(0, 70)} → 网络错误：${e && e.message}`);
+        throw e;
+      }
+    }
+
+    // ---------------------------------------------------------------- 日志系统
+    // 内存缓冲 + 写进油猴存储（刷新页面不丢）+ 面板实时显示 + 一键导出/复制
+    const LOG_KEY = "matLog";
+    const LOG_MAX = 1000;
+    let logBuf = null;
+    let logDirty = false;
+    let logFlushTimer = null;
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const hhmmss = (t) => { const d = new Date(t || Date.now()); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`; };
+
+    function logLine(level, msg) {
+      try {
+        if (!logBuf) logBuf = GM_getValue(LOG_KEY, []) || [];
+        logBuf.push({ t: Date.now(), lv: level, m: String(msg).slice(0, 600) });
+        if (logBuf.length > LOG_MAX) logBuf.splice(0, logBuf.length - LOG_MAX);
+        logDirty = true;
+        if (!logFlushTimer) logFlushTimer = setTimeout(flushLog, 1500);
+        const el = panelEl && panelEl.querySelector("#yzjm-log");
+        if (el) {
+          el.textContent += `\n[${hhmmss()}] ${level}  ${msg}`;
+          el.scrollTop = el.scrollHeight;
+        }
+      } catch (e) { /* 记日志失败不影响主流程 */ }
+    }
+
+    function flushLog() {
+      logFlushTimer = null;
+      if (!logDirty || !logBuf) return;
+      logDirty = false;
+      try { GM_setValue(LOG_KEY, logBuf); } catch (e) { /* ignore */ }
+    }
+
+    /** 拼一份可以直接发给我的诊断文本 */
+    function logText(extra = {}) {
+      flushLog();
+      const buf = GM_getValue(LOG_KEY, []) || [];
+      const mask = (k) => (k ? k.slice(0, 8) + "…" : "(无)");
+      const head = [
+        "===== 易智教 · 资料助手 诊断日志 =====",
+        "脚本版本：" + MAT_VERSION,
+        "导出时间：" + new Date().toLocaleString("zh-CN"),
+        "页面地址：" + location.href,
+        "浏览器：" + navigator.userAgent,
+        "账号：stuId=" + (sessionStorage.getItem("stuId") || "-")
+          + "　姓名=" + (sessionStorage.getItem("login_name") || "-")
+          + "　登录态=" + (token() ? "有效" : "缺失"),
+        "当前设置：" + JSON.stringify({ min: CFG.min, max: CFG.max, tick: CFG.tick,
+                                        gapMin: CFG.gapMin, gapMax: CFG.gapMax }),
+        "列表条数：" + (extra.rows === undefined ? rows.length : extra.rows),
+        "登录票据：" + mask(token()),
+        "------------------------------",
+        `日志（共 ${buf.length} 条，最新在最后）：`,
+      ].join("\n");
+      const body = buf.map((x) => `[${new Date(x.t).toLocaleString("zh-CN")}] ${String(x.lv).padEnd(5)} ${x.m}`).join("\n");
+      return head + "\n" + (body || "（空）") + "\n";
+    }
+
+    // ---------------------------------------------------------------- 纯逻辑
+    /** 列表行 → 类型（视频/图片/文档）。resType：1=视频、3=图片（实测），后缀优先兜底。 */
+    function kindOf(row) {
+      const ext = extOf(row.resName || row.taskName);
+      const rt = row.resType;
+      if (String(rt) === "3" || (!rt && IMAGE_EXT.includes(ext))) return "image";
+      if (VIDEO_EXT.includes(ext) || String(rt) === "1") return "video";
+      return "doc";
+    }
+
+    /** 详情 → 内部结构。⚠️ 上报用的 id 是 detail.id（班级级），不是 resDocument.docId。 */
+    function parseDetail(detail, fallbackId) {
+      const d = detail || {};
+      const doc = d.resDocument || {};
+      const view = d.viewDetail || {};
+      const name = doc.resName || d.resName || d.taskName || "";
+      const id = d.id || d.scDocid || d.docId || fallbackId;
+      let rt = doc.resType;
+      if (rt === undefined || rt === null) rt = d.resType;
+      let kind = "doc";
+      if (String(rt) === "3" || (!rt && IMAGE_EXT.includes(extOf(name)))) kind = "image";
+      else if (VIDEO_EXT.includes(extOf(name)) || String(rt) === "1") kind = "video";
+      return {
+        docId: id, scDocId: id, scId: d.scId, name, kind,
+        resDocId: doc.docId || d.docId,          // 资源 id：打开文档/视频时要它
+        viewTime: Number(view.viewTime) || 0,
+        isView: view.isView, awarded: Number(view.awardScore || d.awardScore || 0),
+      };
+    }
+
+    /** ① "打开"这一步——页面点「预览/播放」时真正干的事，缺了它后台就没有打开记录 */
+    async function openMaterial(item, log = () => {}) {
+      const schoolNum = sessionStorage.getItem("schoolNum") || "";
+      if (item.kind === "video" && item.resDocId) {
+        const r = await api(`teacher/rescourse/videoSliceView?docid=${item.resDocId}&scid=${item.scId}`);
+        log(codeOf(r) === 200 ? "  ① 打开视频 ok（拿到播放地址）" : `  ! 打开视频返回 ${codeOf(r)}（继续）`);
+        return;
+      }
+      if (item.kind === "doc" && item.resDocId) {
+        // 文档：页面点「预览」先发这个（JSON），服务端据此准备预览
+        const r = await api("common/V2/judgeDocument", {
+          method: "POST",
+          body: { resDocid: item.resDocId, schoolNum, fileId: item.resDocId,
+                  resName: item.name, businessType: 0 },
+        });
+        log(codeOf(r) === 200 ? `  ① 打开文档 ok（tresState=${(r.data || {}).tresState}）` : `  ! 打开文档返回 ${codeOf(r)}（继续）`);
+        return;
+      }
+      log("  ① 图片类：直接建查看记录");
+    }
+
+    /** 时长上报动作。图片类没有时长这步（靠"建立查看记录"就算完成）。 */
+    function buildAction(item, seconds) {
+      if (item.kind === "image") return null;
+      if (item.isView && item.viewTime >= seconds) return null;        // 已看够，别把时长改小
+      const target = Math.max(item.viewTime || 0, seconds);
+      if (item.kind === "video") {
+        return { endpoint: "student/lessonsituation/updateWatchTime",
+                 payload: { docId: item.docId, sclassId: item.sclassId, scId: item.scId,
+                            viewTime: target, totalTime: target }, target };
+      }
+      return { endpoint: "student/lessonsituation/updatePreviewTime",
+               payload: { docId: item.docId, scId: item.scId, stuClassId: item.sclassId, viewTime: target }, target };
+    }
+
+    function startViewPayload(item) {
+      return { scDocid: item.scDocId, stuName: item.stuName || "", sclassid: item.sclassId };
+    }
+
+    // ---------------------------------------------------------------- 业务
+    /** 列出所有教学任务下的资料（getStuDocModules 返回的是平铺数组，每份自带你需要的 id）。 */
+    async function listDocs(log = () => {}) {
+      const stuId = sessionStorage.getItem("stuId") || "";
+      const gid = sessionStorage.getItem("indexpage:gid") || "";
+      const teach = await api(`student/task/getteachtask?stuid=${stuId}&gid=${gid}`);
+      if (codeOf(teach) !== 200) throw new Error(`拉教学任务失败（${codeOf(teach)}）`);
+      const out = [];
+      for (const t of (teach.data || [])) {
+        const b = await api(`student/task/getStuDocModules?flag=0&gid=${gid}&key=&type=0&ttid=${t.id}`);
+        if (codeOf(b) !== 200) { log(`  ! ttid=${t.id} 拉资料失败（${codeOf(b)}）`); continue; }
+        for (const d of (b.data || [])) {
+          out.push({ ...d, course: t.courseName || "", cls: t.className || "" });
+        }
+      }
+      return out;
+    }
+
+    async function readDetail(docId, sclassId) {
+      const b = await api(`classroomDocument/getStuDocumentDetail?documentId=${docId}&stuClassId=${sclassId}`);
+      if (codeOf(b) !== 200) throw new Error(`读详情失败（${codeOf(b)}）`);
+      return parseDetail(b.data, docId);
+    }
+
+    /**
+     * 完成一份资料：① 建立查看记录 → ② 上报时长 → ③ 回读确认。
+     * 少 ① 会被服务端静默拒绝（HTTP 200 但 data:false，回读时长不变）——2026-10-05 实测。
+     */
+    async function completeOne(row, { seconds, stuName, log = (m) => logLine("info", m), tick } = {}) {
+      const step = Math.max(1, Number(tick || CFG.tick || 10));
+      const item = { ...row, docId: row.docId || row.id, scDocId: row.docId || row.id,
+                     scId: row.scId, sclassId: row.stuClassId, kind: kindOf(row), stuName,
+                     viewTime: 0, isView: undefined };
+      const before = await readDetail(item.docId, item.sclassId);
+      item.viewTime = before.viewTime; item.isView = before.isView; item.kind = before.kind;
+      item.name = before.name || item.name;
+      item.resDocId = before.resDocId || row.resDocId;
+      if (item.isView && item.viewTime >= seconds) return { status: "skip", item, reason: "已看够，跳过" };
+
+      // ① 打开（文档 judgeDocument / 视频 videoSliceView）
+      await openMaterial(item, log);
+      // ② 建立查看记录
+      if (!item.isView) {
+        const pre = await api("student/lessonsituation/preViewDocumentOfImage",
+          { method: "POST", form: true, body: startViewPayload(item) });
+        if (codeOf(pre) !== 200) return { status: "fail", item, reason: `建立查看记录失败（${codeOf(pre)}）` };
+        log(`  ② 建立查看记录 ok：${item.name.slice(0, 24)}`);
+      }
+      // ③ 视频：先读上次看到哪儿（页面每次都调）
+      if (item.kind === "video") {
+        await api(`student/lessonsituation/getLastViewTime`, { method: "POST", form: true,
+          body: { docId: item.docId, sclassId: item.sclassId } });
+      }
+      // ④ 按节拍分次上报（模拟"每 10 秒一次"），而不是一秒写完
+      const act = buildAction(item, seconds);
+      if (act) {
+        const target = act.target;
+        let reported = Math.max(0, item.viewTime || 0);
+        while (reported < target) {
+          reported = Math.min(target, reported + step);
+          const body = { ...act.payload, viewTime: reported };
+          if (body.totalTime !== undefined) body.totalTime = reported;
+          const r = await api(act.endpoint, { method: "POST", form: true, body });
+          if (codeOf(r) !== 200) return { status: "fail", item, reason: `上报失败（${codeOf(r)}）` };
+          log(`  ③ 上报 ${reported}/${target} 秒`);
+          if (reported < target) await sleep(Math.round(step * 1000 * (0.8 + Math.random() * 0.4)));
+        }
+      }
+      const after = await readDetail(item.docId, item.sclassId);
+      const ok = !!after.isView && (!act || after.viewTime >= act.target);
+      return { status: ok ? "ok" : "unconfirmed", item: { ...item, viewTime: after.viewTime },
+               reason: ok ? "" : "回读没确认（服务端可能没落地）" };
+    }
+
+    // ---------------------------------------------------------------- 运行状态（v1.3.0）
+    // 抄刷题脚本那套：状态落盘 + 代际令牌 + 可停止，页面刷新/跳转后能接着跑。
+    const RUN_KEY = "matRun";
+    let runToken = 0;                      // 每次启动 +1；旧循环发现对不上就自己退出
+
+    const runState = () => GM_getValue(RUN_KEY, null) || null;
+    const isRunning = () => {
+      const s = runState();
+      return !!(s && s.active);
+    };
+    function saveRun(state) {
+      GM_setValue(RUN_KEY, state ? { ...state, at: Date.now() } : null);
+    }
+    function clearRun() { saveRun(null); }
+    /** 面板上的忙碌态：span 的 disabled 没用，得自己加类 + 拦重复点击 */
+    function setBusy(busy) {
+      if (!panelEl) return;
+      panelEl.querySelectorAll(".yzjm-btn").forEach((b) => {
+        if (["run", "inspect", "load"].includes(b.dataset.a)) b.classList.toggle("busy", busy);
+      });
+      const stop = panelEl.querySelector('[data-a="stop"]');
+      if (stop) stop.style.display = busy ? "inline-block" : "none";
+      updateProgress();
+    }
+    function updateProgress() {
+      if (!panelEl) return;
+      const el = panelEl.querySelector("#yzjm-progress");
+      if (!el) return;
+      const s = runState();
+      if (!s || !s.active) { el.textContent = ""; return; }
+      const total = s.total || (s.queue.length + s.done.length + (s.failed || []).length);
+      const left = s.queue.length;
+      const per = ((s.cfg.min + s.cfg.max) / 2 + (s.cfg.gapMin + s.cfg.gapMax) / 2);
+      el.textContent = `进行中：已完成 ${s.done.length}/${total}，队列还剩 ${left} 份`
+        + `（约 ${Math.max(1, Math.round(left * per / 60))} 分钟）；出错 ${(s.failed || []).length}`;
+    }
+
+    // ---------------------------------------------------------------- 界面
+    const css = `
+    .yzjm-launcher{position:fixed;right:16px;bottom:66px;z-index:2147482900;background:#0a7a3d;color:#fff;
+      padding:8px 12px;border-radius:999px;box-shadow:0 6px 18px rgba(0,0,0,.25);cursor:pointer;
+      font:13px/1.2 "Microsoft YaHei",system-ui,sans-serif;user-select:none}
+    .yzjm-panel{position:fixed;right:18px;bottom:18px;width:460px;max-height:72vh;overflow:auto;z-index:2147482901;
+      background:#fff;color:#222;border:1px solid #d7dbe0;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.18);
+      font:13px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+    .yzjm-panel h3{margin:0;padding:9px 12px;font-size:14px;background:#0a7a3d;color:#fff;border-radius:11px 11px 0 0;
+      display:flex;gap:8px;align-items:center}
+    .yzjm-panel h3>span:first-child{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .yzjm-ver{font-size:11px;font-weight:400;opacity:.85;flex:0 0 auto}
+    .yzjm-sec{border-top:1px solid #eef1f5;margin:10px 0 6px;padding-top:8px;font-weight:600;color:#333}
+    .yzjm-field{margin:4px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    .yzjm-num{width:46px;padding:3px 6px;border:1px solid #d7dbe0;border-radius:6px;font:inherit;font-size:12px}
+    .yzjm-body{padding:10px 12px}
+    .yzjm-btn{display:inline-block;padding:4px 9px;margin:2px 4px 2px 0;border-radius:7px;border:1px solid #0a7a3d;
+      background:#0a7a3d;color:#fff;cursor:pointer;font-size:12px}
+    .yzjm-btn.sm{padding:3px 8px;font-size:12px;line-height:1.5}
+    .yzjm-btn.gray{background:#fff;color:#0a7a3d}
+    .yzjm-btn.danger{background:#d1352b;border-color:#d1352b}
+    .yzjm-btn:disabled{opacity:.5;cursor:not-allowed}
+    .yzjm-btn.busy{opacity:.45;pointer-events:none}
+    .yzjm-row{display:flex;gap:6px;align-items:center;padding:4px 0;border-bottom:1px dashed #eceff3;font-size:12px}
+    .yzjm-kind{flex:0 0 auto;padding:0 5px;border-radius:4px;background:#eef4ff;color:#1f6feb}
+    .yzjm-name{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .yzjm-st{flex:0 0 auto;color:#666}
+    .yzjm-ok{color:#0a7a3d;font-weight:700}
+    .yzjm-fail{color:#d1352b}
+    .yzjm-log{max-height:140px;overflow:auto;background:#f6f8fa;border-radius:8px;padding:6px;
+      font-size:12px;white-space:pre-wrap;margin-top:6px}
+    `;
+    const integratedCss = `
+    .yzjm-panel{border-color:#cbd7e6;box-shadow:0 14px 38px rgba(20,48,84,.22)}
+    .yzjm-panel h3{background:#1f6feb}
+    .yzjm-btn{border-color:#1f6feb;background:#1f6feb}
+    .yzjm-btn.gray{background:#fff;color:#1f6feb}
+    .yzjm-btn.danger{background:#d1352b;border-color:#d1352b;color:#fff}
+    .yzjm-btn.busy{opacity:.45;pointer-events:none}
+    .yzjm-panel .yzjm-log{white-space:pre-wrap;word-break:break-word}
+    `;
+    const styleEl = document.createElement("style");
+    styleEl.textContent = css + integratedCss;
+
+    let panelEl = null;
+    let rows = [];
+
+    function renderRows(listEl, logEl) {
+      listEl.innerHTML = rows.map((r, i) => {
+        const kind = kindOf(r);
+        const label = kind === "video" ? "视频" : kind === "image" ? "图片" : "文档";
+        const st = r.__state || "";
+        const cls = st === "ok" ? "yzjm-ok" : (st === "fail" || st === "unconfirmed") ? "yzjm-fail" : "yzjm-st";
+        return `<div class="yzjm-row" data-i="${i}">
+          <span class="yzjm-kind">${label}</span>
+          <span class="yzjm-name" title="${String(r.resName || r.taskName || "").replace(/"/g, "&quot;")}">${String(r.resName || r.taskName || "")}</span>
+          <span class="yzjm-st ${cls}">${st || (r.__viewTime ? r.__viewTime + " 秒" : "未看")}</span></div>`;
+      }).join("") || '<div class="yzjm-st">还没加载列表</div>';
+    }
+
+    function ensurePanel() {
+      if (panelEl && document.body.contains(panelEl)) return panelEl;
+      if (!document.head.contains(styleEl)) (document.head || document.documentElement).appendChild(styleEl);
+      panelEl = document.createElement("div");
+      panelEl.className = "yzjm-panel";
+      const who = sessionStorage.getItem("login_name") || "未登录";
+      panelEl.innerHTML = `<h3><span>易智教 · 资料助手</span><span class="yzjm-ver">v${MAT_VERSION}</span>
+          <span class="yzjm-btn gray sm" data-a="close">收起</span></h3>
+        <div class="yzjm-body">
+          <div class="yzjm-st">当前账号：${who}</div>
+          <div style="margin-top:6px">
+            <span class="yzjm-btn" data-a="load">刷新列表</span>
+            <span class="yzjm-btn" data-a="run">一键完成</span>
+            <span class="yzjm-btn gray" data-a="inspect">查已看</span>
+            <span class="yzjm-btn danger" data-a="stop" style="display:none">停止</span>
+          </div>
+          <div class="yzjm-st" id="yzjm-progress" style="margin-top:2px"></div>
+
+          <div class="yzjm-sec">节奏</div>
+          <div class="yzjm-field">每份停留时长
+            <input class="yzjm-num" id="yzjm-min" value="${CFG.min}"> ~
+            <input class="yzjm-num" id="yzjm-max" value="${CFG.max}"> 秒</div>
+          <div class="yzjm-field">节拍（几秒检查一次）
+            <input class="yzjm-num" id="yzjm-tick" value="${CFG.tick}"> 秒</div>
+          <div class="yzjm-field">每份之间间隔
+            <input class="yzjm-num" id="yzjm-gapmin" value="${CFG.gapMin}"> ~
+            <input class="yzjm-num" id="yzjm-gapmax" value="${CFG.gapMax}"> 秒</div>
+
+          <div class="yzjm-sec">清单</div>
+          <div id="yzjm-list" style="max-height:34vh;overflow:auto"></div>
+
+          <div class="yzjm-sec">日志</div>
+          <div>
+            <span class="yzjm-btn gray" data-a="logexport">导出日志</span>
+            <span class="yzjm-btn gray" data-a="logcopy">复制日志</span>
+            <span class="yzjm-btn gray" data-a="logclear">清空日志</span>
+            <span class="yzjm-st">出问题就把导出的日志发我</span>
+          </div>
+          <div class="yzjm-log" id="yzjm-log">就绪。先「刷新列表」，再「一键完成」。</div>
+        </div>`;
+      document.body.appendChild(panelEl);
+      const listEl = panelEl.querySelector("#yzjm-list");
+      const logEl = panelEl.querySelector("#yzjm-log");
+      const log = (m) => logLine("info", m);
+
+      panelEl.querySelector('[data-a="logexport"]').onclick = () => {
+        try {
+          const blob = new Blob([logText({ rows: rows.length })], { type: "text/plain;charset=utf-8" });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = `yzj-mat-log-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Date.now() % 100000}.txt`;
+          document.body.appendChild(a); a.click(); a.remove();
+          log(`日志已导出到「下载」文件夹（${(logBuf || []).length} 条）`);
+        } catch (e) { alert("导出失败：" + e.message); }
+      };
+      panelEl.querySelector('[data-a="logcopy"]').onclick = async () => {
+        const txt = logText({ rows: rows.length });
+        try {
+          if (typeof GM_setClipboard === "function") GM_setClipboard(txt, "text");
+          else await navigator.clipboard.writeText(txt);
+          log("日志已复制到剪贴板，直接粘给我即可");
+        } catch (e) { alert("复制失败，请用「导出日志」"); }
+      };
+      panelEl.querySelector('[data-a="logclear"]').onclick = () => {
+        if (!confirm("清空运行日志？（题库/设置不受影响）")) return;
+        logBuf = []; GM_setValue(LOG_KEY, []);
+        logEl.textContent = "日志已清空。";
+      };
+
+      panelEl.querySelector('[data-a="close"]').onclick = () => { panelEl.style.display = "none"; showLauncher(); };
+      panelEl.querySelector('[data-a="load"]').onclick = async (e) => {
+        e.target.disabled = true;
+        try {
+          log("拉资料列表…");
+          rows = await listDocs(log);
+          log(`共 ${rows.length} 份资料`);
+          renderRows(listEl, logEl);
+        } catch (err) { log("失败：" + err.message); }
+        e.target.disabled = false;
+      };
+      panelEl.querySelector('[data-a="inspect"]').onclick = async (e) => {
+        e.target.disabled = true;
+        try {
+          for (let i = 0; i < rows.length; i += 1) {
+            try {
+              const d = await readDetail(rows[i].docId, rows[i].stuClassId);
+              rows[i].__viewTime = d.viewTime;
+              rows[i].__state = d.isView ? `${d.viewTime || 0} 秒` : "未看";
+            } catch (err) { rows[i].__state = "查不到"; }
+            renderRows(listEl, logEl);
+          }
+          log("已刷新每份的已看时长");
+        } finally { e.target.disabled = false; }
+      };
+      panelEl.querySelector('[data-a="run"]').onclick = async () => {
+        if (isRunning()) { log("已经有一轮在跑了 —— 等它结束，或点「停止」"); return; }
+        const cfg = readCfg();
+        if (!rows.length) { log("列表是空的，先点「刷新列表」"); return; }
+        const queue = rows.map(toQueueItem);
+        const eta = Math.round(queue.length * ((cfg.min + cfg.max) / 2 + (cfg.gapMin + cfg.gapMax) / 2) / 60);
+        const msg = [
+          `要对 ${queue.length} 份资料上报「已看」吗？`,
+          `每份随机 ${cfg.min}~${cfg.max} 秒，每 ${cfg.tick} 秒上报一次（模拟真实观看节奏），`,
+          `两份之间歇 ${cfg.gapMin}~${cfg.gapMax} 秒。`,
+          "",
+          `预计要跑约 ${eta} 分钟 —— 期间可以刷新/跳转，页面重开后会接着跑；`,
+          "想中断随时点「停止」。已经看过的会跳过。",
+        ].join("\n");
+        if (!confirm(msg)) return;
+        startRun({ queue, cfg });
+      };
+      panelEl.querySelector('[data-a="stop"]').onclick = () => stopRun();
+      return panelEl;
+    }
+
+    function readCfg() {
+      const g = (sel, dflt) => {
+        const el = panelEl && panelEl.querySelector(sel);
+        const v = Number(el && el.value);
+        return Number.isFinite(v) ? v : dflt;
+      };
+      const cfg = {
+        min: g("#yzjm-min", CFG.min), max: g("#yzjm-max", CFG.max),
+        tick: Math.max(3, g("#yzjm-tick", CFG.tick)),
+        gapMin: Math.max(0, g("#yzjm-gapmin", CFG.gapMin)),
+        gapMax: Math.max(0, g("#yzjm-gapmax", CFG.gapMax)),
+      };
+      GM_setValue("matMin", cfg.min); GM_setValue("matMax", cfg.max);
+      GM_setValue("matTick", cfg.tick); GM_setValue("matGapMin", cfg.gapMin); GM_setValue("matGapMax", cfg.gapMax);
+      return cfg;
+    }
+
+    const toQueueItem = (r) => ({ docId: r.docId, stuClassId: r.stuClassId, scId: r.scId,
+                                  resName: r.resName, resType: r.resType, taskName: r.taskName });
+
+    /**
+     * 跑一轮（v1.3.0）：状态落盘 + 代际令牌，所以
+     *   - 连点「一键完成」不会开第二轮（有锁，并且在跑的会被拦下）；
+     *   - 页面刷新/跳转后，boot() 会接着跑剩下的（队列存在油猴存储里）；
+     *   - 「停止」随时能中断。
+     */
+    async function startRun({ queue, cfg, resume = false }) {
+      // v1.3.0：互斥在这层兜底，不管谁调用；但"续跑"（页面重开）要放行
+      if (!resume && isRunning()) {
+        logLine("warn", "已经有一轮在跑了（或上次没跑完）——等它结束，或点「停止」");
+        return false;
+      }
+      const token = ++runToken;
+      let state = runState();
+      if (!state || !state.active) {
+        state = { active: true, runId: "r" + Date.now().toString(36), startedAt: Date.now(),
+                  total: queue.length, cfg, queue, done: [], failed: [] };
+      } else {
+        state.active = true;
+        if (cfg) state.cfg = cfg;
+      }
+      saveRun(state);
+      setBusy(true);
+      logLine("info", `开始处理：队列 ${state.queue.length} 份，设置 ${JSON.stringify(state.cfg)}`);
+      const alive = () => token === runToken && !!(runState() || {}).active;
+      while (state.queue.length) {
+        if (!alive()) { logLine("warn", "本轮已停止（或状态被清掉）"); setBusy(false); return false; }
+        const it = state.queue[0];
+        const sec = randInt(state.cfg.min, state.cfg.max);
+        const pos = state.total - state.queue.length + 1;
+        logLine("info", `[${pos}/${state.total}] ${String(it.resName || it.taskName || "").slice(0, 26)} …`);
+        const r = await completeOne(it, { seconds: sec, tick: state.cfg.tick,
+          stuName: sessionStorage.getItem("login_name") || "", log: (m) => logLine("info", m) });
+        state.queue.shift();
+        if (r.status === "ok" || r.status === "skip") state.done.push(it.docId);
+        else { state.failed.push({ docId: it.docId, name: r.item && r.item.name, reason: r.reason }); logLine("warn", "  × " + r.reason); }
+        const row = rows.find((x) => String(x.docId) === String(it.docId));
+        if (row) row.__state = r.status === "ok" ? `${sec} 秒 ✓` : r.status;
+        saveRun(state);
+        if (panelEl) renderRows(panelEl.querySelector("#yzjm-list"), panelEl.querySelector("#yzjm-log"));
+        setBusy(true);
+        if (state.queue.length) {
+          const gap = randInt(state.cfg.gapMin, state.cfg.gapMax);
+          if (gap > 0) { logLine("info", `  …歇 ${gap} 秒再做下一份`); await sleep(gap * 1000); }
+        }
+      }
+      clearRun();
+      setBusy(false);
+      logLine("info", `本轮结束：成功/跳过 ${state.done.length}，失败 ${state.failed.length}（共 ${state.total}）`);
+      return true;
+    }
+
+    function stopRun() {
+      runToken += 1;                       // 让正在跑的循环下一轮就退出
+      clearRun();
+      setBusy(false);
+      logLine("warn", "已停止本轮（已经写进去的不受影响；剩下的资料不会自动接着跑）");
+    }
+
+    function showLauncher() { return openDialog(); }
+
+    /** 面板重新打开时，把已落盘的日志同步进来。 */
+    function syncLogView() {
+      if (!panelEl) return;
+      const el = panelEl.querySelector("#yzjm-log");
+      if (!el) return;
+      const buf = GM_getValue(LOG_KEY, []) || [];
+      el.textContent = buf.slice(-200).map((x) =>
+        `[${hhmmss(x.t)}] ${String(x.lv || "info").padEnd(5)} ${x.m}`).join("\n")
+        || "就绪。先「刷新列表」，再「一键完成」。";
+      el.scrollTop = el.scrollHeight;
+    }
+
+    /** 从统一助手的「资料」入口打开，不再单独占用右下角悬浮入口。 */
+    function openDialog() {
+      if (!document.body) return null;
+      const old = document.querySelector(".yzjm-integrated-mask");
+      if (old) return old;
+      const mask = document.createElement("div");
+      mask.className = "yzj-mask yzjm-integrated-mask";
+      const p = ensurePanel();
+      p.style.display = "";
+      Object.assign(p.style, {
+        position: "relative",
+        right: "auto",
+        bottom: "auto",
+        width: "min(560px, 96vw)",
+        maxHeight: "88vh",
+        zIndex: "auto",
+      });
+      const title = p.querySelector("h3>span:first-child");
+      if (title) title.textContent = "易智教 · 资料自动浏览";
+      mask.appendChild(p);
+      document.body.appendChild(mask);
+      const close = p.querySelector('[data-a="close"]');
+      if (close) {
+        close.textContent = "关闭";
+        close.onclick = (event) => {
+          if (event && event.stopPropagation) event.stopPropagation();
+          if (isRunning()) logLine("info", "资料面板已收起，当前批量任务会继续运行");
+          mask.remove();
+          panelEl = null;
+        };
+      }
+      mask.addEventListener("click", (event) => {
+        if (event.target === mask && close) close.onclick(event);
+      });
+      syncLogView();
+      updateProgress();
+      return mask;
+    }
+
+    function boot() {
+      if (!document.body) return;
+      // 上次没跑完就接着跑（页面刷新/跳转不再把整轮丢掉）。没有任务时保持安静。
+      const s = runState();
+      if (s && s.active && (s.queue || []).length) {
+        logLine("warn", `检测到上次没跑完：还剩 ${s.queue.length} 份，3 秒后接着跑（可从主助手「资料」里停止）`);
+        setTimeout(() => {
+          const now = runState();
+          if (now && now.active) startRun({ queue: now.queue, cfg: now.cfg, resume: true });
+        }, 3000);
+      } else if (s && s.active) {
+        clearRun();
+      }
+    }
+
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+    else boot();
+    const publicApi = {
+      VERSION: MAT_VERSION, CFG, api, kindOf, parseDetail, buildAction, startViewPayload,
+      openMaterial, listDocs, readDetail, completeOne, codeOf, extOf,
+      logLine, logText, flushLog, LOG_KEY,
+      startRun, stopRun, runState, isRunning, readCfg, toQueueItem, RUN_KEY,
+      ensurePanel, openDialog, syncLogView,
+    };
+    window.__yzjMat = publicApi;
+    return publicApi;
+
+  })();
+
   function boot() {
     try {
       bootInner();
@@ -4870,6 +6460,11 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     captureGlobals();
     logLine("info", `脚本启动 v${YZJ_VERSION}：${location.pathname}${location.hash.slice(0, 30)}`);
     showLauncher();                       // 每个 csgmooc 页面右下角都常驻入口
+    if (isHomeworkPage()) {
+      rememberHomeworkPageContext();
+      setTimeout(rememberHomeworkPageContext, 1200);
+      setTimeout(rememberHomeworkPageContext, 3500);
+    }
     // 提交队列：到点的在这里自动交卷（任何 csgmooc 页面都会检查，关掉页面也不影响下次继续）
     setTimeout(() => processSubmitQueue(), 2500);
     setInterval(() => processSubmitQueue(), 20000);
@@ -4877,11 +6472,10 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     const isCourseTaskList = location.pathname.endsWith("stud_teachTask.html");
     if (isTaskList || isCourseTaskList) rememberClickedTask();
     if (isTaskList) {
-      const timer = setInterval(() => {
-        if (decorateTaskCards() > 0) { clearInterval(timer); log("任务卡片已加按钮"); }
-      }, 1500);
+      // v1.10.0：任务答题已并入主面板；这里只清理旧版卡片按钮，兼容异步渲染的任务列表。
       decorateTaskCards();
-      setTimeout(() => clearInterval(timer), 60000);
+      const cleanupTimer = setInterval(() => decorateTaskCards(), 1500);
+      setTimeout(() => clearInterval(cleanupTimer), 60000);
       // 无人值守：设置里开了就自动开始；已经在跑的继续跑（交卷后会回到这个页面）
       const ua = UA.read();
       if (ua && ua.active) {
@@ -4891,10 +6485,8 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         setTimeout(() => uaStart(true), 3000);
       }
     }
-    if (onTestPage()) {
-      const t = setInterval(() => { if (document.querySelector(".answer-title")) { addTestPageButton(); clearInterval(t); } }, 1500);
-      setTimeout(() => clearInterval(t), 60000);
-    }
+    installPageRouteWatcher();
+    setupPageActions();
     maybeFinalize();
   }
 
@@ -4909,6 +6501,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     VERSION: YZJ_VERSION, CFG,
     selfCheck, serverAnswered, readScore, submitByApi, submitViaApi, verifyGraded,
     finalizeNow, answerOne, judgeTask, writeTask, collectCurrentTestImages, paintCurrentTestAnswers, runForTask, batchAll,
+    scheduleAnswerRefresh, ANSWER_REFRESH_DELAY_MS,
     infoFromCard, infoFromCourseCard, ensureTaskIds, explainError,
     histAll, histAdd, histUpdate, histCsv, lowConfItems, unsupportedTypes, openHistory,
     openSettings,
@@ -4940,5 +6533,13 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     providerById, guessProviderId, aiReady, aiDocFor,
     aiUrl, aiHeaders, aiBody, aiTextOf, aiFinishOf, aiUsageOf, splitDataUrl,
     parseModelList, fetchModelList, testAiConnection, modelForRequest,
+    // v1.7.0 单元评价
+    UNIT_EVALUATION_Q_TYPES, isUnitEvaluationPage, getUnitEvaluationQuery,
+    loadUnitEvaluation, buildUnitEvaluationAnswers, normalizeUnitEvaluationSort,
+    showUnitEvaluationPreview, submitUnitEvaluation, runUnitEvaluation, openUnitEvaluation,
+    openTaskAnswer, addUnitEvaluationButton, setupPageActions,
+    isHomeworkPage, infoFromHomeworkPage, mergeTaskContext, onTestPage,
+    // v1.8.0 资料自动浏览
+    materials: MaterialsModule, openMaterials: () => MaterialsModule.openDialog(),
   };
 })();

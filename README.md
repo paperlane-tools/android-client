@@ -2,15 +2,16 @@
 
 把“刷题助手”和“资料助手”放进一个安卓 App，并提供多实例、扫码登录、日志模式和本地配置。
 
-> **状态：v1.0.5 正式签名版**
+> **状态：v2.0-beta.2 签名测试版**
 >
 > **适用平台：** 易智教云课堂（`csgmooc.com`）
 >
 > **系统要求：** Android 8.0 及以上
 
 - 下载：[Releases](https://github.com/paperlane-tools/android-client/releases)
-- 包名：`com.yzj.client`（debug 包为 `com.yzj.client.debug`）
-- 当前内置脚本：答题助手 `v1.6.9`、资料助手 `v1.3.1`
+- Beta 包名：`com.yzj.client.beta`（可与正式版 `com.yzj.client` 并存）
+- 当前内置脚本：答题助手 `v2.0`，已整合资料自动浏览
+- 主界面副标题显示当前应用版本号
 
 > 安卓版仍是测试项目。追求稳定时，请优先在电脑浏览器里使用
 > [quiz-helper](https://github.com/paperlane-tools/quiz-helper) 和
@@ -20,7 +21,7 @@
 
 - 在一个 App 中创建 2～6 个独立账号实例。
 - 每个实例使用独立 WebView 数据、Cookie 和登录态。
-- 内置刷题助手和资料助手。
+- 通过 v2.0 做题脚本统一提供任务答题、单元评测和资料自动浏览。
 - 支持账号密码页、扫码登录、登录态导入/导出。
 - 支持单实例配置和统一配置方案。
 - 支持题库导入、导出和清空。
@@ -211,6 +212,15 @@
 ```text
 app/build/outputs/apk/debug/app-debug.apk
 ```
+
+Beta 签名包：
+
+```powershell
+gradle assembleBeta
+```
+
+产物位于 `app/build/outputs/apk/beta/app-beta.apk`。Beta 分支的 `v2.0-beta.*`
+标签由 `.github/workflows/beta.yml` 构建并发布为预发布版本。
 
 开发树中如果存在相邻的 `quiz/` 和 `materials/` 目录，构建任务会尝试同步最新用户脚本；独立克隆本仓库时应使用仓库内 `app/src/main/assets/` 的版本。
 

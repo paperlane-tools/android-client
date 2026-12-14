@@ -323,8 +323,9 @@ abstract class AccountActivity : Activity() {
         lastInjectedUrl = url
         val shim = "window.__YZJ_SLOT=$accountSlot;\n" + readAsset("shim.js")
         val quiz = readAsset("yzj-quiz.user.js")
-        val mat = readAsset("yzj-mat.user.js")
-        val all = "$shim\n;\n$quiz\n;\n$mat\n;"
+        // V2 已把资料自动浏览整合进做题脚本；再注入独立资料脚本会覆盖
+        // window.__yzjMat，并产生重复面板和两套运行状态。
+        val all = "$shim\n;\n$quiz\n;"
         view.evaluateJavascript(all) { verifyInjection() }
     }
 

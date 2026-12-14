@@ -60,8 +60,12 @@ class MainActivity : Activity() {
         })
         root.addView(header)
 
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "?" }
         root.addView(Ui.text(this,
-            "单台模拟器内多实例运行 · Keystore 加密 · 12 小时会话保活", 13, Ui.MUTED)
+            "v${versionName} · 单台模拟器内多实例运行 · Keystore 加密 · 12 小时会话保活",
+            13, Ui.MUTED)
             .apply { setPadding(0, Ui.dp(this@MainActivity, 6), 0, Ui.dp(this@MainActivity, 6)) })
 
         summary = Ui.text(this, "", 12, Ui.MUTED).apply {

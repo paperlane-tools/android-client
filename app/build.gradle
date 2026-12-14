@@ -23,8 +23,8 @@ android {
         applicationId "com.yzj.client"
         minSdk 26
         targetSdk 34
-        versionCode 105
-        versionName "1.0.5"
+        versionCode 20002
+        versionName "2.0-beta.2"
         manifestPlaceholders = [controlPermission: "com.yzj.client.release.permission.CONTROL"]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -53,6 +53,13 @@ android {
             resValue "string", "control_permission", "com.yzj.client.release.permission.CONTROL"
             if (hasReleaseSigning) signingConfig signingConfigs.release
         }
+        beta {
+            minifyEnabled false
+            applicationIdSuffix ".beta"
+            manifestPlaceholders = [controlPermission: "com.yzj.client.beta.permission.CONTROL"]
+            resValue "string", "control_permission", "com.yzj.client.beta.permission.CONTROL"
+            if (hasReleaseSigning) signingConfig signingConfigs.release
+        }
     }
 
     compileOptions {
@@ -71,26 +78,28 @@ dependencies {
 }
 
 gradle.taskGraph.whenReady { graph ->
-    if (!hasReleaseSigning &&
-        graph.allTasks.any { it.name.toLowerCase().contains("release") }) {
+    def needsSigning = graph.allTasks.any {
+        def name = it.name.toLowerCase()
+        name.contains("release") || name == "assemblebeta" || name == "bundlebeta" ||
+            name.startsWith("packagebeta") || name.startsWith("validatesigningbeta") ||
+            name.startsWith("lintvitalbeta")
+    }
+    if (!hasReleaseSigning && needsSigning) {
         throw new GradleException(
-            "Release signing is not configured. Provide keystore.properties or YZJ_RELEASE_* environment variables."
+            "Release/beta signing is not configured. Provide keystore.properties or YZJ_RELEASE_* environment variables."
         )
     }
 }
 
-// Keep the Android assets in sync with the two canonical userscripts.
-// Rebuilding the APK always picks up the latest quiz/materials scripts.
+// Prefer the integrated V2 quiz script when building from the main working tree.
+// The committed asset is authoritative in standalone repository checkouts.
 def syncUserscripts = tasks.register('syncUserscripts', Copy) {
-    // 独立仓库里没有 ../quiz 与 ../materials；只有开发树里才同步。
-    def quizSrc = rootProject.file('../quiz/csgmooc-helper.user.js')
-    def matSrc = rootProject.file('../materials/userscript/csgmooc-materials.user.js')
-    onlyIf { quizSrc.exists() && matSrc.exists() }
+    def quizV2 = rootProject.file('../quiz/csgmooc-helper.user-V2.0.js')
+    def quizLegacy = rootProject.file('../quiz/csgmooc-helper.user.js')
+    def quizSrc = quizV2.exists() ? quizV2 : quizLegacy
+    onlyIf { quizSrc.exists() }
     if (quizSrc.exists()) {
         from(quizSrc) { rename { 'yzj-quiz.user.js' } }
-    }
-    if (matSrc.exists()) {
-        from(matSrc) { rename { 'yzj-mat.user.js' } }
     }
     into(layout.projectDirectory.dir('src/main/assets'))
 }
