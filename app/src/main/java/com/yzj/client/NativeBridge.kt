@@ -205,63 +205,6 @@ class NativeBridge(
     }
 
     @JavascriptInterface
-    fun licenseStatus(): String = licenseCall {
-        LicenseManager.status(activity, slot).toString()
-    }
-
-    @JavascriptInterface
-    fun licenseActivate(code: String?): String = licenseCall {
-        LicenseManager.activate(activity, code).toString()
-    }
-
-    @JavascriptInterface
-    fun licenseReserveTask(taskKey: String?, taskType: String?): String = licenseCall {
-        LicenseManager.reserveTask(activity, slot, taskKey, taskType).toString()
-    }
-
-    @JavascriptInterface
-    fun licenseCompleteTask(taskKey: String?): String = licenseCall {
-        LicenseManager.completeTask(activity, slot, taskKey).toString()
-    }
-
-    @JavascriptInterface
-    fun licenseReleaseTask(taskKey: String?): String = licenseCall {
-        LicenseManager.releaseTask(activity, slot, taskKey).toString()
-    }
-
-    @JavascriptInterface
-    fun licenseHeartbeat(): String = licenseCall {
-        LicenseManager.heartbeat(activity, slot).toString()
-    }
-
-    private fun licenseCall(block: () -> String): String {
-        val raw = runCatching(block).getOrElse { error ->
-            LicenseManager.recordExternalError(
-                activity, "bridge-exception", error.message ?: error.javaClass.simpleName
-            )
-            JSONObject()
-                .put("ok", false)
-                .put("code", LicenseManager.CDK)
-                .put("reason", "bridge-exception")
-                .put("message", "授权系统异常：${error.message}")
-                .toString()
-        }
-        runCatching {
-            val result = JSONObject(raw)
-            if (!result.optBoolean("ok", true)) {
-                val reason = result.optString("reason", "license-error")
-                val message = result.optString("message", "")
-                activity.appendLog(
-                    "error",
-                    "${LicenseManager.CDK} 实例${slot + 1} $reason " +
-                        message.ifBlank { "自动任务授权校验失败" }
-                )
-            }
-        }
-        return raw
-    }
-
-    @JavascriptInterface
     fun setClipboard(text: String?) {
         activity.runOnUiThread {
             val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

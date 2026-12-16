@@ -41,7 +41,7 @@ object AnnouncementDialog {
         box.addView(body)
         scroll.addView(box)
         val dialog = AlertDialog.Builder(activity)
-            .setTitle("更新公告 · v2.0.1")
+            .setTitle("更新公告 · v2.0.0")
             .setView(scroll)
             .setPositiveButton("知道了", null)
             .create()
@@ -60,7 +60,7 @@ object AnnouncementDialog {
             @Suppress("DEPRECATION")
             info.versionCode
         }
-    }.getOrDefault(20004)
+    }.getOrDefault(20003)
 
     private val CONTENT = """
         最近版本更新
@@ -76,15 +76,8 @@ object AnnouncementDialog {
         v1.0.5
         · 共享题库迁移到 SQLite，电脑端使用 IndexedDB。
 
-        v2.0.1
-        · 修复部分 WiFi/热点屏蔽 UDP NTP 导致误报 cdk-502。
-        · 新增 HTTPS 多源可信时间回退，校时恢复更及时。
-
         v2.0.0
         · 全新 V2 自动化流程，整合任务作答与资料自动浏览。
         · 支持单元测验（单元评价）功能。
-        · 新增卡密激活与自动任务次数系统。
-
-        提示：卡密只限制自动任务；未激活、没有网络或次数用完时，登录、配置、题库和人工操作仍可继续使用。
     """
 }

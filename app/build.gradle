@@ -23,8 +23,8 @@ android {
         applicationId "com.yzj.client"
         minSdk 26
         targetSdk 34
-        versionCode 20004
-        versionName "2.0.1"
+        versionCode 20003
+        versionName "2.0.0"
         manifestPlaceholders = [controlPermission: "com.yzj.client.release.permission.CONTROL"]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -90,22 +90,4 @@ gradle.taskGraph.whenReady { graph ->
             "Release/beta signing is not configured. Provide keystore.properties or YZJ_RELEASE_* environment variables."
         )
     }
-}
-
-// Prefer the integrated V2 quiz script when building from the main working tree.
-// The committed asset is authoritative in standalone repository checkouts.
-def syncUserscripts = tasks.register('syncUserscripts', Copy) {
-    def quizV2 = rootProject.file('../quiz-helper/csgmooc-helper.user-V2.0.js')
-    def legacyV2 = rootProject.file('../quiz/csgmooc-helper.user-V2.0.js')
-    def quizLegacy = rootProject.file('../quiz/csgmooc-helper.user.js')
-    def quizSrc = quizV2.exists() ? quizV2 : (legacyV2.exists() ? legacyV2 : quizLegacy)
-    onlyIf { quizSrc.exists() }
-    if (quizSrc.exists()) {
-        from(quizSrc) { rename { 'yzj-quiz.user.js' } }
-    }
-    into(layout.projectDirectory.dir('src/main/assets'))
-}
-
-tasks.named('preBuild').configure {
-    dependsOn(syncUserscripts)
 }

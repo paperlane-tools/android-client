@@ -9,8 +9,8 @@ const activity = read("./app/src/main/java/com/yzj/client/AccountActivity.kt");
 const workflow = read("./.github/workflows/beta.yml");
 const script = read("./app/src/main/assets/yzj-quiz.user.js");
 
-assert.match(build, /versionCode\s+20002\b/);
-assert.match(build, /versionName\s+"2\.0-beta\.2"/);
+assert.match(build, /versionCode\s+20003\b/);
+assert.match(build, /versionName\s+"2\.0\.0"/);
 assert.match(build, /beta\s*\{[\s\S]*?applicationIdSuffix\s+"\.beta"/);
 assert.match(main, /packageManager\.getPackageInfo\(packageName, 0\)\.versionName/);
 assert.match(workflow, /gradle assembleBeta --no-daemon/);

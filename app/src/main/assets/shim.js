@@ -135,49 +135,6 @@
     }
   };
 
-  function licenseCall(method, args) {
-    var n = native();
-    if (!n || typeof n[method] !== "function") {
-      return { ok: true, enabled: false, code: "", message: "" };
-    }
-    try {
-      var raw = n[method].apply(n, args || []);
-      var value = JSON.parse(String(raw || "{}"));
-      value.enabled = true;
-      return value;
-    } catch (e) {
-      return {
-        ok: false,
-        enabled: true,
-        code: "cdk-502",
-        reason: "shim-exception",
-        message: "授权桥接失败：" + String(e && e.message || e)
-      };
-    }
-  }
-
-  window.YzjLicense = {
-    enabled: !!(native() && native().licenseReserveTask),
-    status: function () {
-      return licenseCall("licenseStatus", []);
-    },
-    activate: function (code) {
-      return licenseCall("licenseActivate", [String(code || "")]);
-    },
-    reserveTask: function (taskKey, taskType) {
-      return licenseCall("licenseReserveTask", [String(taskKey || ""), String(taskType || "")]);
-    },
-    completeTask: function (taskKey) {
-      return licenseCall("licenseCompleteTask", [String(taskKey || "")]);
-    },
-    releaseTask: function (taskKey) {
-      return licenseCall("licenseReleaseTask", [String(taskKey || "")]);
-    },
-    heartbeat: function () {
-      return licenseCall("licenseHeartbeat", []);
-    }
-  };
-
   window.GM_getValue = function (k, dflt) {
     try {
       var n = native();

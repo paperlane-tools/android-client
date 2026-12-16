@@ -32,7 +32,6 @@ import java.util.Locale
 class MainActivity : Activity() {
     private lateinit var list: LinearLayout
     private lateinit var summary: TextView
-    private lateinit var licenseView: TextView
     private var pendingBankSlot = -1
     private var pendingExportSlot = -1
 
@@ -70,13 +69,9 @@ class MainActivity : Activity() {
             .apply { setPadding(0, Ui.dp(this@MainActivity, 6), 0, Ui.dp(this@MainActivity, 6)) })
 
         summary = Ui.text(this, "", 12, Ui.MUTED).apply {
-            setPadding(0, 0, 0, Ui.dp(this@MainActivity, 4))
-        }
-        root.addView(summary)
-        licenseView = Ui.text(this, "", 12, Ui.MUTED).apply {
             setPadding(0, 0, 0, Ui.dp(this@MainActivity, 10))
         }
-        root.addView(licenseView)
+        root.addView(summary)
 
         val addRow = Ui.row(this)
         addRow.addView(Ui.button(this, "+ 添加实例", false).apply {
@@ -170,7 +165,7 @@ class MainActivity : Activity() {
             },
             "全部重置" to { confirmResetAll() }
         ))
-        addGroup("配置与授权", listOf(
+        addGroup("配置管理", listOf(
             "统一配置" to {
                 ConfigDialog.show(this@MainActivity, -1) { refreshStatus() }
             },
@@ -334,7 +329,6 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatus() {
-        refreshLicenseSummary()
         val count = InstanceStore.count(this)
         val now = System.currentTimeMillis()
         for (i in 0 until count) {
@@ -389,23 +383,6 @@ class MainActivity : Activity() {
         summary.text = "实例 $count/${InstanceStore.MAX} · 配置方案 " +
             "${ConfigStore.profileNames(ConfigStore.load(this)).size} 个 · " +
             "会话保活 ${if (SessionKeeper.isRunning) "开" else "关"}"
-    }
-
-    private fun refreshLicenseSummary() {
-        val st = LicenseManager.status(this, -1)
-        val active = st.optBoolean("active")
-        val remaining = st.optInt("remainingCredits")
-        val completed = st.optInt("completedTasksSinceActivation")
-        val timeOk = st.optBoolean("lastCheckOk", true)
-        licenseView.text = when {
-            !active -> "授权：未激活 · cdk-502"
-            !timeOk -> "授权：剩余 $remaining 次 · cdk-502（联网校时失败）"
-            remaining <= 0 -> "授权：剩余 0 次 · cdk-502"
-            else -> "授权：剩余 $remaining 次 · 本次激活后已完成 $completed 个自动任务"
-        }
-        licenseView.setTextColor(
-            if (active && remaining > 0 && timeOk) Ui.ACCENT else Ui.WARN
-        )
     }
 
     private fun showPreview(slot: Int, hasStatus: Boolean) {
@@ -492,7 +469,6 @@ class MainActivity : Activity() {
         SecureStore.remove(this, SecureStore.sessionName(slot))
         StatusStore.delete(this, slot)
         PreviewStore.delete(this, slot)
-        LicenseManager.releaseSlotReservations(this, slot)
         val prefs = getSharedPreferences("yzj_gm", MODE_PRIVATE)
         val editor = prefs.edit()
         val prefix = "slot$slot:"
