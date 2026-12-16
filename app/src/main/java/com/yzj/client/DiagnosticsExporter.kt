@@ -38,6 +38,12 @@ object DiagnosticsExporter {
             putFile(zip, "app/app.log", AppLog.appFile(context))
             putFile(zip, "app/app.log.1", File(AppLog.appFile(context).absolutePath + ".1"))
             putText(zip, "android/logcat-yzj.txt", collectLogcat())
+            putText(zip, "license/status.json",
+                LicenseManager.diagnosticStatus(context).toString(2))
+            putText(zip, "license/usage.json",
+                LicenseManager.diagnosticUsage(context).toString(2))
+            putText(zip, "license/events.log",
+                LicenseManager.diagnosticEvents(context))
 
             val gm = readSharedPrefs(context)
             for (slot in 0 until count) {
@@ -134,6 +140,9 @@ object DiagnosticsExporter {
         - instances/instance-N/materials-script.log：资料脚本自己的日志缓冲
         - instances/instance-N/status.json：该实例最后运行状态
         - instances/instance-N/runtime-config.json：不含 API Key 的运行配置
+        - license/status.json：机器码、余额、最近激活时间与可信时间
+        - license/usage.json：最近激活以来的任务与实例用量
+        - license/events.log：兑换、预留、完成、退款与 cdk-502 事件
         - android/logcat-yzj.txt：与本 App 标签相关的 Android 系统日志
 
         日志中的 token、Cookie、API Key 等敏感值会自动隐藏。

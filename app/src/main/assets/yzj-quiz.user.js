@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         易智教云课堂 · 自动作答助手
 // @namespace    yzj-js
-// @version      2.0
+// @version      2.0.1
 // @description  在已登录的 csgmooc 页面上自动作答与浏览资料：支持文字/图片题、单选/多选/判断/填空/连线/排序/问答、单元评价 AI 作答；支持资料批量浏览、节拍上报、续跑/停止与日志；支持多家 AI 服务商、自动检测可用模型、自动交卷与跳过规则
 // @author       yzj-js
 // @match        https://www.csgmooc.com/*
@@ -17,12 +17,17 @@
 (function () {
   "use strict";
 
-const YZJ_VERSION = "2.0";
+const YZJ_VERSION = "2.0.1";
 
   // ------------------------------------------------ v1.4.0：题型与跳过规则
   /** 站点题型编号（取自站点自己的模板与 stud_add_test.min.js） */
   const Q_TYPE = { SINGLE: 0, MULTI: 1, JUDGE: 2, BLANK: 3, SUBJECTIVE: 4, CODE: 5, LINE: 6, SORT: 7 };
   const Q_TYPE_NAME = { 0: "单选", 1: "多选", 2: "判断", 3: "填空", 4: "主观/问答", 5: "视听/代码", 6: "连线", 7: "排序" };
+  /** 教学任务卡片上的 ttype；3 是讨论答疑，不是测验。 */
+  const TEACHING_TASK_TYPE_NAME = {
+    0: "测验", 1: "作业", 2: "分组任务", 3: "讨论答疑",
+    4: "投票", 5: "无跳转任务", 7: "头脑风暴", 8: "资料",
+  };
   /**
    * 支持作答的题型；其余一律整套跳过（不调 AI、不写、不交）。
    * v1.4.3 加连线(6)：站点口径是「左序号+右字母」用 # 连接，如 1A#2B#3C。
@@ -405,6 +410,215 @@ const YZJ_VERSION = "2.0";
     }
   }
 
+  /** 卡密/在线时间校验失败：作为不可重试的配置类错误，立即停止当前自动流程。 */
+  const CDK_CODE = "cdk-502";
+  class LicenseError extends Error {
+    constructor(message, reason = "") {
+      super(String(message || "自动任务授权校验失败"));
+      this.name = "LicenseError";
+      this.code = CDK_CODE;
+      this.reason = String(reason || "");
+    }
+  }
+
+  /**
+   * Android 原生授权桥的统一封装。
+   * 浏览器/Tampermonkey 里没有 window.YzjLicense 时全部为 no-op，不影响电脑端。
+   */
+  const LicenseGuard = (() => {
+    let activeLeases = 0;
+    let monitorTimer = null;
+    let hardFailure = null;
+    let lastHeartbeatAt = 0;
+
+    const bridge = () => {
+      const api = window.YzjLicense;
+      return api && api.enabled !== false ? api : null;
+    };
+
+    function stopMonitorIfIdle() {
+      if (activeLeases <= 0 && monitorTimer) {
+        clearInterval(monitorTimer);
+        monitorTimer = null;
+      }
+    }
+
+    function startMonitor() {
+      if (!bridge() || monitorTimer) return;
+      monitorTimer = setInterval(() => {
+        try {
+          heartbeat();
+        } catch (_) {
+          // fail() 已写入 cdk-502 日志并 toast；正在执行的循环会在下一个检查点退出。
+        }
+      }, 60000);
+    }
+
+    function fail(result, fallbackMessage = "自动任务授权校验失败") {
+      if (hardFailure) return hardFailure;
+      const reason = String((result && result.reason) || "license-invalid");
+      const detail = String((result && (result.message || result.errmsg))
+        || fallbackMessage);
+      hardFailure = new LicenseError(detail, reason);
+      try { logLine("error", `${CDK_CODE} ${reason}: ${detail}`); } catch (_) { /* ignore */ }
+      try { toast(`${CDK_CODE} · ${detail}`, 10000); } catch (_) { /* ignore */ }
+      try { abortInflight(); } catch (_) { /* ignore */ }
+      return hardFailure;
+    }
+
+    function heartbeat() {
+      const api = bridge();
+      if (!api) return { ok: true, enabled: false };
+      let result = null;
+      try {
+        result = typeof api.heartbeat === "function" ? api.heartbeat() : api.status();
+      } catch (e) {
+        throw fail({ reason: "bridge-error", message: String((e && e.message) || e) });
+      }
+      if (!result || result.ok === false
+          || (result.code && String(result.code) === CDK_CODE)) {
+        throw fail(result || { reason: "heartbeat-failed" });
+      }
+      lastHeartbeatAt = Date.now();
+      return result;
+    }
+
+    function assertHealthy() {
+      if (!bridge()) return;
+      if (hardFailure) throw hardFailure;
+    }
+
+    function beginLease(lease) {
+      if (!lease || !lease.enabled || lease.active) return lease;
+      lease.active = true;
+      activeLeases += 1;
+      startMonitor();
+      return lease;
+    }
+
+    function endLease(lease) {
+      if (!lease || !lease.enabled || !lease.active) return lease;
+      lease.active = false;
+      activeLeases = Math.max(0, activeLeases - 1);
+      stopMonitorIfIdle();
+      return lease;
+    }
+
+    function reserve(key, taskType) {
+      const api = bridge();
+      if (!api) return { key, taskType, enabled: false, active: false };
+      hardFailure = null;
+      let result = null;
+      try {
+        result = api.reserveTask(key, taskType);
+      } catch (e) {
+        throw fail({ reason: "bridge-error", message: String((e && e.message) || e) });
+      }
+      if (!result || result.ok !== true
+          || (result.code && String(result.code) === CDK_CODE)) {
+        throw fail(result || { reason: "reserve-failed" }, "自动任务授权校验失败");
+      }
+      lastHeartbeatAt = Date.now();
+      return beginLease({ key, taskType, enabled: true, active: false });
+    }
+
+    /** 延迟提交队列里已存在预留：接管本轮心跳，但不重复预留/扣次。 */
+    function adopt(key, taskType) {
+      if (!bridge() || !key) {
+        return { key: key || "", taskType: taskType || "", enabled: false, active: false };
+      }
+      return beginLease({ key, taskType: taskType || "unknown", enabled: true, active: false });
+    }
+
+    function completeKey(key) {
+      const api = bridge();
+      if (!api || !key) return { ok: true, enabled: false };
+      let result = null;
+      try {
+        result = typeof api.completeTask === "function"
+          ? api.completeTask(key) : { ok: true, enabled: false };
+        if (result && result.ok === false) {
+          logLine("error", `${CDK_CODE} complete ${key}: `
+            + String(result.message || result.reason || "确认计费失败"));
+        }
+      } catch (e) {
+        logLine("error", `${CDK_CODE} complete ${key}: ${String((e && e.message) || e)}`);
+      }
+      return result || { ok: true };
+    }
+
+    function releaseKey(key) {
+      const api = bridge();
+      if (!api || !key) return { ok: true, enabled: false };
+      let result = null;
+      try {
+        result = typeof api.releaseTask === "function"
+          ? api.releaseTask(key) : { ok: true, enabled: false };
+      } catch (e) {
+        logLine("warn", `释放未完成任务预留失败 ${key}: ${String((e && e.message) || e)}`);
+      }
+      return result || { ok: true };
+    }
+
+    function completeLease(lease) {
+      if (lease && lease.key) completeKey(lease.key);
+      return endLease(lease);
+    }
+
+    function releaseLease(lease) {
+      if (lease && lease.key && lease.enabled) releaseKey(lease.key);
+      return endLease(lease);
+    }
+
+    function taskMeta(info) {
+      if (!info || !info.tmid) throw new Error("任务缺少 tmid，无法计费");
+      if (String(info.taskType || "") === "3") {
+        return { key: `discussion:${info.tmid}`, taskType: "discussion" };
+      }
+      if (info.homeworkid || String(info.taskType || "") === "1") {
+        return { key: `homework:${info.tmid}`, taskType: "homework" };
+      }
+      return { key: `quiz:${info.tmid}`, taskType: "quiz" };
+    }
+
+    function attach(info, lease) {
+      if (!info || !lease || !lease.key) return info;
+      info.licenseTaskKey = lease.key;
+      info.licenseTaskType = lease.taskType;
+      return info;
+    }
+
+    function completeInfo(info) {
+      return completeKey(info && info.licenseTaskKey);
+    }
+
+    function releaseInfo(info) {
+      return releaseKey(info && info.licenseTaskKey);
+    }
+
+    function resetFailure() {
+      hardFailure = null;
+    }
+
+    function keepalive() {
+      if (!bridge()) return;
+      if (!lastHeartbeatAt || Date.now() - lastHeartbeatAt >= 55000) heartbeat();
+      assertHealthy();
+    }
+
+    function failure() {
+      return hardFailure;
+    }
+
+    return {
+      enabled: () => !!bridge(),
+      reserve, adopt, heartbeat, assertHealthy,
+      completeKey, releaseKey, completeLease, releaseLease, endLease,
+      taskMeta, attach, completeInfo, releaseInfo,
+      resetFailure, failure, fail, keepalive,
+    };
+  })();
+
   // ------------------------------------------------------------ 单实例锁（S2 修正版）
   const LOCK_KEY = "runLock";
   const OWNER_KEY = "ownerId";
@@ -578,6 +792,9 @@ const YZJ_VERSION = "2.0";
   /** 给人看的一句话：结论（码）→ 该干什么。短到一眼能看完（v1.5.1 起） */
   function explainError(e) {
     const msg = String((e && e.message) || e || "");
+    if (e && (e.code === CDK_CODE || e.name === "LicenseError")) {
+      return `${CDK_CODE}：${msg}`;
+    }
     if (/登录|203|login-error|未登录|authtoken/.test(msg)) return "云课堂登录过期 → 重新登录 csgmooc 再试";
     if (/model[\s\S]{0,30}?(not\s*exist|not\s*found|不存在|无效|invalid|unknown)/i.test(msg)
         || /没有(这个|该)?模型/.test(msg)) return "模型名不对 → 点「检测模型」挑一个能用的";
@@ -1867,19 +2084,6 @@ const YZJ_VERSION = "2.0";
       .map((o) => String(o.letter || "").toUpperCase()).filter(Boolean);
   }
 
-  /** 题干里实际画出的空位标记数；部分旧题接口只返回一个 optionJson。 */
-  function visibleBlankCount(q) {
-    const text = String((q && q.desc) || "");
-    return (text.match(/_{2,}|＿{2,}|[（(]\s*[)）]/g) || []).length;
-  }
-
-  /** 站点只有一个输入框，但题干视觉上写了多个空（平台题目数据不一致）。 */
-  function isSingleInputMultiBlank(q) {
-    return Number(q && q.type) === Q_TYPE.BLANK
-      && (Number(q.blanks) || 1) === 1
-      && visibleBlankCount(q) > 1;
-  }
-
   /**
    * 按题型把模型输出归一化成能直接写进服务器的 answerStr（v1.4.0）：
    *   单选/判断 → 一个字母
@@ -1923,12 +2127,8 @@ const YZJ_VERSION = "2.0";
     if (type === Q_TYPE.BLANK) {
       const parts = s.split(BLANK_SEP).map((x) => x.trim());
       const n = Number(q.blanks) || 0;
+      if (n && parts.length !== n) throw new Error(`${tag}（填空）有 ${n} 个空，模型给了 ${parts.length} 段`);
       if (parts.some((x) => !x)) throw new Error(`${tag}（填空）存在空答案`);
-      if (n && parts.length !== n) {
-        // 题干有两个横线、但平台实际只给一个输入框：把多段合并成一个答案文本。
-        if (isSingleInputMultiBlank(q) && parts.length > 1) return parts.join("，");
-        throw new Error(`${tag}（填空）有 ${n} 个空，模型给了 ${parts.length} 段`);
-      }
       return parts.join(BLANK_SEP);
     }
     if (type === Q_TYPE.SUBJECTIVE) {
@@ -1967,6 +2167,10 @@ const YZJ_VERSION = "2.0";
   /** 每种题型该怎么写 answer（写进提示词，避免多选只回一个字母） */
   function typeInstruction(q) {
     const type = Number(q && q.type);
+    if (q && q.discussion) {
+      return "讨论题：answer 是一段可直接发布的讨论答复，先直接回答问题，再作简要说明；"
+        + "控制在 80~450 字，最多 500 字；只写答复正文，不要「答案：」前缀、Markdown 或代码块";
+    }
     if (type === Q_TYPE.MULTI) {
       return "多选题：answer 必须是**全部**正确选项的字母，按选项顺序直接相连，不要空格、逗号或其它符号，例如 ABD";
     }
@@ -1974,10 +2178,6 @@ const YZJ_VERSION = "2.0";
       return "判断题：answer 是一个字母（以本题选项为准）";
     }
     if (type === Q_TYPE.BLANK) {
-      if (isSingleInputMultiBlank(q)) {
-        return "填空题：站点本题只有 1 个输入框。即使题干中看起来有多个空，也请把完整答案合并为一个答案文本，"
-          + `不要使用 ${BLANK_SEP}，不要拆成多段`;
-      }
       return `填空题（共 ${Number(q.blanks) || 1} 个空）：answer 是各空答案按顺序用 ${BLANK_SEP} 连接，`
         + `例如 LISTEN${BLANK_SEP}ESTABLISHED；只有一个空时直接写答案文本`;
     }
@@ -2321,6 +2521,124 @@ const YZJ_VERSION = "2.0";
     };
   }
 
+  /** 作业任务名与候选题标题的宽松比较：忽略空白和常见标点。 */
+  function normalizeHomeworkChoiceText(value) {
+    return stripHtml(String(value || ""))
+      .toLowerCase()
+      .replace(/[\s:：,，。.!！?？;；、()（）\[\]【】{}<>《》"“”'‘’`·_\-—]+/g, "")
+      .trim();
+  }
+
+  /**
+   * v2.0.6：历史课堂的作业任务（ttype=1）卡片本身没有 homeworkid。
+   * 站点会先查 showOrChooseHomework；未选题时再进入 showHomework 选题页。
+   * 这里复用同一流程：已选则直接补齐；只有一个候选则直接选；多个候选题
+   * 仅在任务名称能唯一匹配时自动选，避免替用户选错题。
+   */
+  async function resolveHomeworkContext(info) {
+    if (!info || String(info.taskType || "") !== "1" || info.homeworkid) return "";
+    const baseBody = { mId: String(info.tmid), refId: String(info.sclassid) };
+    try {
+      const qs = new URLSearchParams(baseBody);
+      const r = await api("student/taskmodule/showOrChooseHomework?" + qs.toString());
+      const code = Number(r && (r.errcode !== undefined ? r.errcode : r.code)) || 0;
+      if (code && code !== 200) {
+        const why = (r && (r.errmsg || r.message)) || "服务器未返回选题状态";
+        return `读取作业选题状态失败（${code} ${why}）`;
+      }
+      const data = (r && r.data) || {};
+      if (Number(data.flag) === 1 || data.flag === true) {
+        if (data.homeworkid === undefined || data.homeworkid === null || data.homeworkid === ""
+          || data.smid === undefined || data.smid === null || data.smid === "") {
+          return "服务器说作业已选题，但没有返回 homeworkid 或 submitId";
+        }
+        info.homeworkid = String(data.homeworkid);
+        info.submitId = String(data.smid);
+        info.homework = true;
+        try {
+          sessionStorage.setItem("hworkid", info.homeworkid);
+          sessionStorage.setItem("stusubmitid", info.submitId);
+        } catch { /* sessionStorage 不可用时不影响接口流程 */ }
+        logLine("info", `已补齐作业上下文：homeworkid=${info.homeworkid} submitId=${info.submitId}`);
+        return "";
+      }
+
+      const listResp = await api("student/taskmodule/showHomework?" + new URLSearchParams(baseBody).toString());
+      const listCode = Number(listResp && (listResp.errcode !== undefined ? listResp.errcode : listResp.code)) || 0;
+      if (listCode && listCode !== 200) {
+        const why = (listResp && (listResp.errmsg || listResp.message)) || "服务器未返回候选题";
+        return `读取作业候选题失败（${listCode} ${why}）`;
+      }
+      const candidates = Array.isArray(listResp && listResp.data && listResp.data.homeworkIds)
+        ? listResp.data.homeworkIds.filter((item) => item && item.id !== undefined && item.id !== null && item.id !== "")
+        : [];
+      if (!candidates.length) return "作业任务没有可选题目，请先在页面选择题目";
+
+      let selected = candidates.length === 1 ? candidates[0] : null;
+      if (!selected) {
+        const labels = [...new Set([info.name, info.title]
+          .map(normalizeHomeworkChoiceText)
+          .filter(Boolean))];
+        const exact = [];
+        const fuzzy = [];
+        for (const candidate of candidates) {
+          let detail = null;
+          try {
+            const detailResp = await api("student/taskmodule/showHomeworkById?"
+              + new URLSearchParams({ mId: String(info.tmid), homeworkId: String(candidate.id) }).toString());
+            const detailCode = Number(detailResp && (detailResp.errcode !== undefined ? detailResp.errcode : detailResp.code)) || 0;
+            if (!detailCode || detailCode === 200) detail = (detailResp && detailResp.data) || null;
+          } catch (e) {
+            logLine("warn", `读取候选题 ${candidate.id} 标题失败：${explainError(e)}`);
+          }
+          if (!detail) continue;
+          const title = normalizeHomeworkChoiceText(detail.title);
+          if (!title) continue;
+          if (labels.includes(title)) exact.push(candidate);
+          else if (labels.some((label) => title.includes(label) || label.includes(title))) fuzzy.push(candidate);
+        }
+        const matched = exact.length === 1 ? exact : (exact.length === 0 && fuzzy.length === 1 ? fuzzy : []);
+        if (matched.length === 1) selected = matched[0];
+      }
+      if (!selected) {
+        return `作业任务有 ${candidates.length} 道候选题，无法按任务名称唯一匹配，请先在页面选择题目`;
+      }
+
+      const chooseResp = await api("student/taskmodule/chooseHomework", {
+        method: "POST", form: true,
+        body: {
+          mId: String(info.tmid),
+          refId: String(info.sclassid),
+          homeworkId: String(selected.id),
+          isMulti: selected.cmSelect === undefined || selected.cmSelect === null ? "" : String(selected.cmSelect),
+        },
+      });
+      const chooseCode = Number(chooseResp && (chooseResp.errcode !== undefined ? chooseResp.errcode : chooseResp.code)) || 0;
+      if (chooseCode && chooseCode !== 200) {
+        const why = (chooseResp && (chooseResp.errmsg || chooseResp.message)) || "服务器未确认选题";
+        return `选择作业题目失败（${chooseCode} ${why}）`;
+      }
+      const chosenData = chooseResp && chooseResp.data;
+      const smid = chosenData && typeof chosenData === "object"
+        ? (chosenData.smid !== undefined ? chosenData.smid : chosenData.submitId)
+        : chosenData;
+      if (smid === undefined || smid === null || smid === "") {
+        return "已选择作业题目，但服务器没有返回 submitId";
+      }
+      info.homeworkid = String(selected.id);
+      info.submitId = String(smid);
+      info.homework = true;
+      try {
+        sessionStorage.setItem("hworkid", info.homeworkid);
+        sessionStorage.setItem("stusubmitid", info.submitId);
+      } catch { /* sessionStorage 不可用时不影响接口流程 */ }
+      logLine("info", `已选择作业题目：homeworkid=${info.homeworkid} submitId=${info.submitId}`);
+      return "";
+    } catch (e) {
+      return `读取作业选题失败：${explainError(e)}`;
+    }
+  }
+
   /**
    * spoc4 的入口 URL 只带 tmid/sclassid/tcid，真正的 submitId 由站点再查一次。
    * 历史课堂任务卡没有 tm_subid，所以这里补齐；旧任务卡已有 submitId 时不发请求。
@@ -2328,6 +2646,13 @@ const YZJ_VERSION = "2.0";
   async function ensureTaskIds(info) {
     if (!info || !info.tmid) throw new Error("任务上下文缺少 tmid");
     if (!info.sclassid) throw new Error("没识别到班级 ID（sclassid）");
+    const taskType = String(info.taskType || "");
+    if (taskType === "1" && !info.homeworkid) {
+      info.homeworkResolveError = await resolveHomeworkContext(info);
+    }
+    // 讨论答疑等教学活动不使用测验的 submitId；作业已在上方按站点选题流程补齐。
+    if (taskType && taskType !== "0" && taskType !== "1" && !info.homeworkid) return info;
+    if (taskType === "1" && !info.homeworkid) return info;
     if (info.homeworkid) {
       if (!info.tcid) throw new Error("没识别到课程 ID（tcid）");
       if (!info.ttid) throw new Error("没识别到教师任务 ID（ttid）");
@@ -2371,9 +2696,23 @@ const YZJ_VERSION = "2.0";
   async function runForTask(info, btn) {
     if (busy) { toast("上一个任务还在处理中，请稍候…"); return; }
     busy = true;
+    let lease = null;
+    let keepLease = false;
     try {
       if (btn) { btn.disabled = true; btn.textContent = "识别中…"; }
       say(`开始处理：${info.title || info.name}（tmid=${info.tmid}）`);
+      const leaseMeta = LicenseGuard.taskMeta(info);
+      lease = LicenseGuard.reserve(leaseMeta.key, leaseMeta.taskType);
+      LicenseGuard.attach(info, lease);
+      LicenseGuard.assertHealthy();
+      if (info.homeworkid && await homeworkSubmitted(info)) {
+        say("这套作业已经在服务器上提交过了，跳过。");
+        toast(`「${info.title || info.name}」已在服务器提交过`, 6000);
+        return;
+      }
+      const taskType = String(info.taskType || "");
+      logLine("info", `任务类型 ttype=${taskType || "-"}`
+        + (taskType ? `（${TEACHING_TASK_TYPE_NAME[taskType] || "未知"}）` : ""));
       // 判题逻辑只保留一份：judgeTask（含题库命中优先、分批、选项校验）
       const judged = await judgeTask(info);
       say("判题完成：" + judged.questions.map((_, i) => `${i + 1}${judged.byNo[i + 1] || "（判不了）"}`).join(" "));
@@ -2382,8 +2721,13 @@ const YZJ_VERSION = "2.0";
       if (judged.incomplete) say(`⚠ 有 ${judged.missing.length} 题判不了，这次不自动交卷（写入其余题目，空缺留给你补）`);
       const wantFinal = choice === "writeFinal" && !judged.incomplete;
       const wrote = await writeAnswers(info, judged.questions, judged.byNo, wantFinal, judged.keysByNo);
+      if (wrote && wrote.licenseHold) keepLease = true;
       if (wrote && wrote.ok) scheduleAnswerRefresh();
     } catch (e) {
+      if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+        say(`自动任务已停止：${CDK_CODE} ${e.message || "授权校验失败"}`);
+        return;
+      }
       if (e instanceof SkipError) {
         say(`已跳过：${e.reason}`);
         toast(`「${info.title || info.name}」已跳过：${e.reason}`, 8000);
@@ -2393,6 +2737,8 @@ const YZJ_VERSION = "2.0";
       say("失败：" + why);
       toast("自动作答失败：" + why, 8000);
     } finally {
+      if (lease && !keepLease) LicenseGuard.releaseLease(lease);
+      else LicenseGuard.endLease(lease);
       busy = false;
       if (btn) { btn.disabled = false; btn.textContent = "AI 自动作答"; }
     }
@@ -2415,6 +2761,7 @@ const YZJ_VERSION = "2.0";
     });
     const low = questions.map((_, i) => i + 1)
       .filter((n) => conf[n] !== undefined && conf[n] < CFG.lowConfidence);
+    const isDiscussion = !!(questions && questions[0] && questions[0].discussion);
     const isHw = !!(questions && questions[0] && questions[0].homework);
     const rows = questions.map((qid, i) => {
       const ans = String(byNo[i + 1] || "");
@@ -2436,17 +2783,19 @@ const YZJ_VERSION = "2.0";
     const box = document.createElement("div");
     box.className = "yzj-mask";
     box.innerHTML = `<div class="yzj-dialog" style="width:460px">
-      <h3 style="margin:0 0 6px;font-size:15px">${esc(info.title || info.name)} · AI 判题结果</h3>
+      <h3 style="margin:0 0 6px;font-size:15px">${esc(info.title || info.name)} · ${isDiscussion ? "AI 讨论答复" : "AI 判题结果"}</h3>
+      ${isDiscussion ? `<div style="background:#eef5ff;border:1px solid #b7d4ff;border-radius:8px;padding:6px 8px;margin-bottom:6px">
+        这是<b>讨论答疑</b>：点下面按钮会直接<b>提交讨论答复</b>，不会写入测验答案。</div>` : ""}
       ${low.length ? `<div style="background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:6px 8px;margin-bottom:6px">
         低置信度题号：${low.join("、")}（阈值 ${CFG.lowConfidence}，建议人工看一眼）</div>` : ""}
       ${isHw ? `<div style="background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:6px 8px;margin-bottom:6px">
         这是<b>作业/练习</b>：站点没有「只保存不提交」的接口，点下面按钮就等于<b>提交作业</b>。</div>` : ""}
       <div style="max-height:46vh;overflow:auto">${rows}</div>
-      ${opts.autoMs ? `<div class="yzj-tip" style="margin-top:8px">无人值守：<b id="yzj-count">${Math.round(opts.autoMs / 1000)}</b> 秒后自动${opts.finalize ? "交卷" : "写入"}（点「取消并停止」可中断）</div>` : ""}
+      ${opts.autoMs ? `<div class="yzj-tip" style="margin-top:8px">无人值守：<b id="yzj-count">${Math.round(opts.autoMs / 1000)}</b> 秒后自动${isDiscussion ? "提交讨论答复" : (opts.finalize ? "交卷" : "写入")}（点「取消并停止」可中断）</div>` : ""}
       <div style="margin-top:12px;text-align:right">
         <span class="yzj-btn gray" data-a="cancel">${opts.autoMs ? "取消并停止" : "取消"}</span>
-        ${isHw ? "" : '<span class="yzj-btn" data-a="write">写入答案</span>'}
-        <span class="yzj-btn red" data-a="writeFinal">${isHw ? "提交作业" : "写入并交卷"}</span>
+        ${isHw || isDiscussion ? "" : '<span class="yzj-btn" data-a="write">写入答案</span>'}
+        <span class="yzj-btn red" data-a="writeFinal">${isDiscussion ? "提交讨论答复" : (isHw ? "提交作业" : "写入并交卷")}</span>
       </div></div>`;
     document.body.appendChild(box);
     let settled = false;
@@ -2468,14 +2817,28 @@ const YZJ_VERSION = "2.0";
         left -= 1;
         const el = box.querySelector("#yzj-count");
         if (el) el.textContent = String(Math.max(0, left));
-        if (left <= 0) finish(opts.finalize ? "writeFinal" : "write");
+        if (left <= 0) finish(isDiscussion || opts.finalize ? "writeFinal" : "write");
       }, 1000);
     }
     });
   }
 
   async function writeAnswers(info, questions, byNo, finalize, keysByNo) {
+    let licenseHold = false;
     try {
+      if (String(info.taskType || "") === "3") {
+        const w = await writeTask(info, questions, byNo);
+        if (!w || !w.ok) {
+          say("讨论答复未提交。");
+          return { ok: false, written: 0, total: 1, discussion: true };
+        }
+        histAdd({ at: Date.now(), tmid: String(info.tmid), name: info.name, title: info.title,
+                  count: 1, answers: w.answers, keys: keysByNo, tokens: lastUsage,
+                  source: "讨论(提交)", score: null, note: "讨论答复已提交" });
+        say("讨论答复已提交。");
+        toast(`「${info.title || info.name}」讨论答复已提交`, 9000);
+        return { ok: true, written: 1, total: 1, discussion: true };
+      }
       // v1.4.1：作业（含主观题）没有"只保存不提交"的接口，这里就是提交
       if (info.homeworkid) {
         const w = await writeTask(info, questions, byNo);
@@ -2487,7 +2850,8 @@ const YZJ_VERSION = "2.0";
           ? `「${info.title || info.name}」作业已排队：约 ${w.dueInMin} 分钟后自动提交`
           : `「${info.title || info.name}」作业已提交${w.confirmed ? "（已确认）" : ""}`, 9000);
         return { ok: !!w.ok, written: w.ok || 0, total: w.total || 1,
-          homework: true, queued: !!w.queued, confirmed: !!w.confirmed };
+          homework: true, queued: !!w.queued, confirmed: !!w.confirmed,
+          licenseHold: !!w.queued };
       }
       say("正在写入答案…");
       let ok = 0, skipped = 0;
@@ -2503,6 +2867,7 @@ const YZJ_VERSION = "2.0";
         });
         if (r && r.data && r.data.flag === 1) ok += 1;
         await sleep(150);
+        LicenseGuard.assertHealthy();
       }
       if (onTestPage()) {
         const painted = await paintCurrentTestAnswers(byNo);
@@ -2513,8 +2878,10 @@ const YZJ_VERSION = "2.0";
                 count: questions.length, answers: byNo, keys: keysByNo, tokens: lastUsage,
                 source: finalize ? "手动+交卷" : "手动", score: null });
       if (finalize) {
+        LicenseGuard.assertHealthy();
         const r = await deliverSubmit(info, questions.length);
         if (r.queued) {
+          licenseHold = true;
           toast(`已排入提交队列：约 ${r.dueInMin} 分钟后自动交卷（关页面也没事，下次打开会继续）`, 9000);
         } else if (r.ok) {
           histUpdate(info.tmid, { score: r.score, right: r.right, total: r.total });
@@ -2524,6 +2891,7 @@ const YZJ_VERSION = "2.0";
           else histUpdate(info.tmid, { note: "交卷未成功：" + ((res && res.reason) || "未知") });
         } else {
           GM_setValue("pendingFinalize", { ...info, count: questions.length, at: Date.now() });
+          licenseHold = true;
           say("接口交卷没成功 → 打开答题页用界面交卷…");
           const taskCards = [...document.querySelectorAll("li.contentLi")].filter((card) => !isTeachingMaterialCard(card));
           const li = taskCards.find((card) => String(card.getAttribute("tmid")) === String(info.tmid)) || taskCards[0];
@@ -2532,8 +2900,11 @@ const YZJ_VERSION = "2.0";
       } else {
         toast(`已写入 ${ok}/${questions.length} 题（没有交卷）`, 6000);
       }
-      return { ok: ok > 0, written: ok, total: questions.length };
+      return { ok: ok > 0, written: ok, total: questions.length, licenseHold };
     } catch (e) {
+      if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+        throw e;
+      }
       say("写入失败：" + e.message);
       toast("写入失败：" + e.message, 8000);
       return { ok: false, written: 0, total: questions.length, error: e };
@@ -2571,7 +2942,21 @@ const YZJ_VERSION = "2.0";
    * 返回 {verdict:"ok"|"skip", kind, reason, ids, questions}
    */
   async function inspectTask(info) {
+    const taskType = String(info.taskType || "");
+    if (taskType === "3") return inspectDiscussionTask(info);
     await ensureTaskIds(info);
+    if (taskType === "1" && !info.homeworkid) {
+      return {
+        verdict: "skip", kind: "homework",
+        reason: info.homeworkResolveError || "作业任务尚未完成选题，请先在页面选择题目",
+      };
+    }
+    if (taskType && taskType !== "0" && taskType !== "1" && !info.homeworkid) {
+      return {
+        verdict: "skip", kind: "unsupported",
+        reason: `任务类型 ${taskType}（${TEACHING_TASK_TYPE_NAME[taskType] || "未知"}）暂不支持自动作答`,
+      };
+    }
     // 1) 有 homeworkid → 作业页那套接口（v1.4.1：主观题也能答，正文走 subResult）
     if (info.homeworkid) {
       let d = null;
@@ -2611,24 +2996,55 @@ const YZJ_VERSION = "2.0";
       return { verdict: "ok", kind: "homework", homework: true, ids: [q.id], questions: [q], reason: "" };
     }
 
-    // 2) 测验：先看服务器上有没有题目（空任务直接跳过，不再重试）
-    const ansResp = await api("student/testquiz/v1/getStuTestQuizAnswer", {
-      method: "POST", form: true,
-      body: { stuClassId: info.sclassid, submitId: info.submitId, tmid: info.tmid },
-    });
+    // 2) 测验：getStuTestQuizAnswer 只代表“学生已有作答记录”。
+    //    新任务尚未作答时它天然是空数组，不能据此认定试卷没有题目。
+    let ansResp = null;
+    let answerError = null;
+    try {
+      ansResp = await api("student/testquiz/v1/getStuTestQuizAnswer", {
+        method: "POST", form: true,
+        body: { stuClassId: info.sclassid, submitId: info.submitId, tmid: info.tmid },
+      });
+    } catch (e) {
+      answerError = e;
+      logLine("warn", "读已有答题记录失败：" + explainError(e) + "，继续读取试卷题目");
+    }
+    const answerCode = Number(ansResp && (ansResp.code || ansResp.errcode)) || 0;
+    const answerOk = !answerError && (!answerCode || answerCode === 200);
+    const answerWhy = (ansResp && (ansResp.message || ansResp.errmsg)) || "";
+    if (!answerOk && !answerError) {
+      logLine("warn", `读已有答题记录失败（${answerCode} ${answerWhy}），继续读取试卷题目`);
+    }
     const rows = Array.isArray(ansResp && ansResp.data) ? ansResp.data : [];
-    if (!rows.length) {
-      const code = (ansResp && (ansResp.code || ansResp.errcode)) || 0;
-      if (code && code !== 200) {
-        throw new Error(`读题目列表失败（${code} ${(ansResp && (ansResp.message || ansResp.errmsg)) || ""}）`);
-      }
+    const answerIds = rows.map((x) => x && x.questionId)
+      .filter((x) => x !== undefined && x !== null && x !== "");
+
+    // getquestionsum 才是试卷的题目清单。先读它，题库未命中的题会继续交给 AI；
+    // 已有作答记录只在题目接口为空时兜底，绝不能拿它判断“空任务”。
+    let qs = [];
+    let paperError = null;
+    try {
+      qs = await fetchPaperQuestions(info);
+    } catch (e) {
+      paperError = e;
+      logLine("warn", "读试卷题目失败：" + explainError(e));
+    }
+    let ids = qs.map((q) => q && q.id)
+      .filter((x) => x !== undefined && x !== null && x !== "");
+    if (ids.length) {
+      qs = qs.filter((q) => q && q.id !== undefined && q.id !== null && q.id !== "");
+    } else {
+      ids = answerIds;
+    }
+    if (!ids.length) {
+      if (paperError) throw new Error(`读不到试卷题目：${explainError(paperError)}`);
+      if (answerError) throw answerError;
+      if (!answerOk) throw new Error(`读题目列表失败（${answerCode} ${answerWhy}）`);
       return { verdict: "skip", kind: "empty", reason: "服务器上没有题目（空任务）" };
     }
-    const ids = rows.map((x) => x && x.questionId).filter((x) => x !== undefined && x !== null);
+    logLine("info", `试卷读取完成：${ids.length} 题；题库未命中会自动继续调用 AI 搜题`);
 
     // 3) 题型 + 内容规则：全部在调 AI 之前判掉
-    let qs = [];
-    try { qs = await loadTextQuestions(info, ids); } catch (e) { qs = []; }
     const bad = unsupportedTypes(qs);
     if (bad.length) {
       const names = [...new Set(bad.map((q) => q.typeName || Q_TYPE_NAME[q.type] || String(q.type)))].join("/");
@@ -2639,12 +3055,180 @@ const YZJ_VERSION = "2.0";
     return { verdict: "ok", ids, questions: qs, reason: "" };
   }
 
+
+  /** 讨论答疑任务：读取题干和附件，不复用测验接口。 */
+  function discussionFilesOf(naire) {
+    let files = naire && (naire.naireFiles || naire.naire_files || naire.files);
+    if (typeof files === "string") {
+      try { files = JSON.parse(files); } catch { files = []; }
+    }
+    return Array.isArray(files) ? files : [];
+  }
+
+  async function fetchDiscussionTask(info) {
+    const r = await api(`teacher/taskmodule/getNaireByTmid?tmid=${encodeURIComponent(info.tmid)}`);
+    const code = Number(r && (r.errcode !== undefined ? r.errcode : r.code)) || 0;
+    if (code && code !== 200) {
+      const why = (r && (r.errmsg || r.message)) || "服务器未返回讨论内容";
+      throw new Error(`读讨论任务失败（${code} ${why}）`);
+    }
+    const data = r && r.data;
+    const naires = Array.isArray(data)
+      ? data
+      : (data && Array.isArray(data.naires) ? data.naires
+        : (data && (data.q_desc || data.naireFiles) ? [data] : []));
+    const descParts = [];
+    const images = [];
+    const seen = new Set();
+    const addImage = (src) => {
+      const url = absoluteAssetUrl(src);
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      images.push(url);
+    };
+    for (const naire of naires) {
+      if (!naire) continue;
+      const rawDesc = String(naire.q_desc || naire.qDesc || naire.desc || "");
+      const text = stripHtml(rawDesc);
+      if (text && !descParts.includes(text)) descParts.push(text);
+      for (const url of extractImageUrls(rawDesc)) addImage(url);
+      for (const file of discussionFilesOf(naire)) {
+        if (!file) continue;
+        addImage(file.finalViewUrl || file.final_view_url || file.url || file.res_url || file.src);
+      }
+    }
+    return {
+      id: "discussion",
+      type: Q_TYPE.SUBJECTIVE,
+      typeName: "讨论/简答",
+      desc: descParts.join("\n"),
+      images,
+      options: [],
+      blanks: 0,
+      discussion: true,
+    };
+  }
+
+  async function inspectDiscussionTask(info) {
+    await ensureTaskIds(info);
+    const q = await fetchDiscussionTask(info);
+    if (!q.desc && !q.images.length) {
+      return { verdict: "skip", kind: "discussion-empty", reason: "讨论任务没有题干或附件" };
+    }
+    const hit = matchSkipRule(questionPlainText(q));
+    if (hit) {
+      return { verdict: "skip", kind: "rule", reason: `命中跳过规则「${hit}」`, ids: [q.id], questions: [q] };
+    }
+    logLine("info", `讨论任务读取完成：${q.desc ? "有题干" : "仅有附件"}，题库未命中会继续调用 AI`);
+    return { verdict: "ok", kind: "discussion", discussion: true, ids: [q.id], questions: [q], reason: "" };
+  }
+
+  /** 讨论答复只接受纯文本，去掉 Markdown/HTML，并按站点输入框限制到 500 字。 */
+  function plainDiscussionAnswer(text) {
+    let s = String(text === undefined || text === null ? "" : text).trim();
+    s = s.replace(/```(?:[\w-]+)?\s*([\s\S]*?)```/g, "$1");
+    s = s.replace(/^```(?:[\w-]+)?\s*/i, "").replace(/\s*```$/i, "");
+    s = s.replace(/<br\s*\/?\s*>/gi, "\n").replace(/<\/p\s*>/gi, "\n").replace(/<[^>]*>/g, " ");
+    s = s.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'");
+    s = s.replace(/^#{1,6}\s+/gm, "").replace(/^\s*[-*+]\s+/gm, "").replace(/^\s*\d+[.)、]\s+/gm, "");
+    s = s.replace(/\*\*(.*?)\*\*/g, "$1").replace(/__(.*?)__/g, "$1")
+      .replace(/[*_`~]/g, "");
+    s = s.replace(/^\s*(?:答案|作答|答)\s*[:：]\s*/i, "");
+    s = s.replace(/\r\n?/g, "\n").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    const sentenceEnd = /[。！？；.!?]$/;
+    if (chars.length > 500) {
+      let head = chars.slice(0, 500).join("");
+      const cut = Math.max(
+        head.lastIndexOf("。"), head.lastIndexOf("！"), head.lastIndexOf("？"),
+        head.lastIndexOf("；"), head.lastIndexOf("\n")
+      );
+      head = cut >= 80 ? head.slice(0, cut + 1).trim() : head.replace(/[，、,：:\s]+$/, "").trim();
+      s = head;
+    }
+    if (!sentenceEnd.test(s)) {
+      if (Array.from(s).length >= 500) s = Array.from(s).slice(0, 499).join("");
+      s += "。";
+    }
+    return s;
+  }
+
+  async function judgeDiscussionTask(info, insp) {
+    loadTaskMeta();
+    const q = insp.questions[0];
+    const keysByNo = {}, sourceByNo = {}, byNo = {};
+    const keys = bankKeys(info, q, 1, null);
+    keysByNo[1] = keys;
+    if (CFG.useBank) {
+      const hit = await bankLookup(keys, null, 1);
+      const text = hit && plainDiscussionAnswer(hit.a);
+      if (text) {
+        byNo[1] = text;
+        sourceByNo[1] = "bank";
+      }
+    }
+    let confidence = null;
+    let why = "";
+    if (!byNo[1]) {
+      const r = await askAI({
+        imageUrls: q.images || [], questions: [q], count: 1,
+        taskName: `${info.name} ${info.title}`, ranges: [[0, 1]],
+      });
+      const a = ((r && r.answers) || [])[0];
+      if (a && a.answer) {
+        const text = plainDiscussionAnswer(a.answer);
+        if (text) {
+          byNo[1] = text;
+          sourceByNo[1] = "ai";
+          confidence = a.confidence === undefined ? null : Number(a.confidence);
+          why = a.why || "";
+        }
+      }
+      if (!byNo[1]) {
+        const lastError = (r && r.lastError) || "";
+        throw new SkipError(lastError ? `模型没给出讨论答复（${lastError}）` : "模型没给出讨论答复",
+                          isFatalAiError(lastError) ? "config" : "unjudgeable");
+      }
+    }
+    await bankNoteMany(keysByNo, [q], info);
+    say(`  讨论答复：${byNo[1].slice(0, 30)}…`);
+    return {
+      discussion: true, questions: [q], byNo,
+      answers: [{ no: 1, answer: byNo[1], confidence, why }],
+      answerText: { 1: byNo[1] }, count: 1, keysByNo, sourceByNo,
+      failedNos: [], missing: [], incomplete: false,
+    };
+  }
+
+  async function submitDiscussion(info, content) {
+    const plain = plainDiscussionAnswer(content);
+    if (!plain) throw new Error("讨论答复为空");
+    const r = await api("teacher/taskmodule/studentOrTeachDiscuss", {
+      method: "POST", form: true,
+      body: {
+        tmid: info.tmid,
+        content: plain,
+        sclassid: info.sclassid,
+        tid: "",
+        naireFileJson: "[]",
+      },
+    });
+    const code = Number(r && (r.errcode !== undefined ? r.errcode : r.code)) || 0;
+    if (code !== 200) {
+      const why = (r && (r.errmsg || r.message)) || "服务器未确认提交";
+      throw new Error(`提交讨论答复失败（${code} ${why}）`);
+    }
+    return r;
+  }
+
   /** 第一步 B：判题（不写任何东西），返回题目与答案 */
   async function judgeTask(info, pre = null) {
     loadTaskMeta();                              // v1.4.7: warm up course/class cache for bank tags
     const insp = pre || await inspectTask(info);
     if (insp.verdict === "skip") throw new SkipError(insp.reason, insp.kind);
     if (insp.homework) return judgeHomework(info, insp);
+    if (insp.discussion) return judgeDiscussionTask(info, insp);
     const questions = insp.ids;
 
     const qs = insp.questions && insp.questions.length ? insp.questions : null;
@@ -2749,8 +3333,7 @@ const YZJ_VERSION = "2.0";
       say(`题库全部命中（${questions.length} 题），这次不调用 AI`);
     }
 
-    // S6 + v1.4.0：文字版按题型校验并归一化（多选 ABD、填空 a#CSG#b）。
-    // 单题不合法只跳过该题，不能因为一道脏题把整卷的其他答案一起丢掉。
+    // S6 + v1.4.0：文字版按题型校验并归一化（多选 ABD、填空 a#CSG#b）；不合法就整卷不写
     if (typedOk) {
       const invalid = [];
       for (let i = 0; i < qs.length; i += 1) {
@@ -2761,16 +3344,9 @@ const YZJ_VERSION = "2.0";
             preserveHtml: sourceByNo[n] === "bank",
           });
         }
-        catch (e) {
-          invalid.push(e.message);
-          delete byNo[n];
-          if (!failedNos.includes(n)) failedNos.push(n);
-          logLine("warn", `${e.message}；本题留空，继续处理其他题目`);
-        }
+        catch (e) { invalid.push(e.message); }
       }
-      if (invalid.length) {
-        say(`⚠ 有 ${invalid.length} 题答案格式不合法，已留空这些题，继续写入其余题目`);
-      }
+      if (invalid.length) throw new Error(invalid.slice(0, 5).join("；"));
     } else {
       // 图片版：只认 A~J 的字母（多选就多个字母，最多 4 个，去重），挡住"unknown"这类噪声
       const invalid = [];
@@ -2917,6 +3493,13 @@ const YZJ_VERSION = "2.0";
 
   /** 第二步：写答案 */
   async function writeTask(info, questions, byNo) {
+    if (String(info.taskType || "") === "3") {
+      const content = plainDiscussionAnswer(byNo && byNo[1]);
+      if (!content) return { ok: 0, skipped: 1, total: 1, answers: byNo || {}, count: 1, discussion: true };
+      await submitDiscussion(info, content);
+      LicenseGuard.completeInfo(info);
+      return { ok: 1, skipped: 0, total: 1, answers: { 1: content }, count: 1, discussion: true };
+    }
     // v1.4.1：作业正文只能靠 subResult 落库（提交即生效，没有"只保存"的接口）
     if (info.homeworkid) {
       const ans = byNo[1];
@@ -2931,6 +3514,7 @@ const YZJ_VERSION = "2.0";
       const t0 = Date.now();
       await submitHomework(info, ans);
       const confirmed = await waitHomeworkSubmitted(info, 6);
+      LicenseGuard.completeInfo(info);
       logLine("info", `作业提交${confirmed ? "已确认" : "已发出（未回读到提交时间）"}，`
         + `用时 ${Math.round((Date.now() - t0) / 1000)}s`);
       say(`作业已提交${confirmed ? "（服务器已确认）" : "（已发出）"}。`);
@@ -2955,6 +3539,7 @@ const YZJ_VERSION = "2.0";
       } else {
         await sleep(120);
       }
+      LicenseGuard.assertHealthy();
       heartbeatLock();
     }
     if (onTestPage()) await paintCurrentTestAnswers(byNo);
@@ -3016,10 +3601,17 @@ const YZJ_VERSION = "2.0";
     let submitted = 0, skipped = 0;
     for (let i = 0; i < infos.length; i += 1) {
       if (!alive()) { say("批量作答已被停止。"); break; }
-      const info = infos[i];
+      const info = { ...infos[i] };
+      let lease = null;
+      let keepLease = false;
       heartbeatLock();
       say(`[${i + 1}/${infos.length}] ${info.title || info.name} 判题中…`);
       try {
+        LicenseGuard.resetFailure();
+        const leaseMeta = LicenseGuard.taskMeta(info);
+        lease = LicenseGuard.reserve(leaseMeta.key, leaseMeta.taskType);
+        LicenseGuard.attach(info, lease);
+        LicenseGuard.assertHealthy();
         // v1.4.2：已提交过的作业不再重复交
         if (CFG.uaSkipAnswered && info.homeworkid && await homeworkSubmitted(info)) {
           skipped += 1;
@@ -3039,12 +3631,15 @@ const YZJ_VERSION = "2.0";
           if (r.incomplete) say(`[${i + 1}/${infos.length}] ⚠ 有 ${r.missing.length} 题判不了，这套不自动交卷`);
           toFinal = doFinal && !r.incomplete;
           if (r.homework) toFinal = false;              // 作业在写入时就已提交，别再走选择题的交卷
+          if (r.queued) keepLease = true;
         } else {
           const j = await judgeTask(info);
+          LicenseGuard.assertHealthy();
           const choice = await showPreview(info, j.questions, j.byNo, j.answers, j.answerText,
             { autoMs: 5000, finalize: doFinal, onCancel: () => say("批量已停止。") });
           if (choice === "cancel") { say("批量作答已被取消。"); break; }
           const w = await writeTask(info, j.questions, j.byNo);
+          LicenseGuard.assertHealthy();
           count = j.count;
           say(`[${i + 1}/${infos.length}] 写入 ${w.ok}/${w.total} 题`);
           histAdd({ at: Date.now(), tmid: String(info.tmid), name: info.name, title: info.title,
@@ -3052,14 +3647,28 @@ const YZJ_VERSION = "2.0";
           if (j.incomplete) say(`[${i + 1}/${infos.length}] ⚠ 有 ${j.missing.length} 题判不了，这套不自动交卷`);
           toFinal = choice === "writeFinal" && !j.incomplete;
           if (w.homework) toFinal = false;              // 同上：作业提交即生效
+          if (w.queued) keepLease = true;
         }
         if (toFinal) {
+          LicenseGuard.assertHealthy();
           const r = await deliverSubmit(info, count);
-          if (r.queued) say(`[${i + 1}/${infos.length}] 已排入提交队列（约 ${r.dueInMin} 分钟后交卷）`);
+          if (r.queued) {
+            keepLease = true;
+            say(`[${i + 1}/${infos.length}] 已排入提交队列（约 ${r.dueInMin} 分钟后交卷）`);
+          }
           else if (r.ok) { submitted += 1; histUpdate(info.tmid, { score: r.score, right: r.right, total: r.total }); }
-          else say(`[${i + 1}/${infos.length}] 交卷没成功，已排队稍后重试`);
+          else {
+            const mins = Math.max(1, randInt(CFG.delaySubmitMin, CFG.delaySubmitMax));
+            enqueueSubmit(info, count, Date.now() + mins * 60000);
+            keepLease = true;
+            say(`[${i + 1}/${infos.length}] 交卷没成功，已排队约 ${mins} 分钟后重试`);
+          }
         }
       } catch (e) {
+        if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+          say(`批量已停止：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+          break;
+        }
         if (e instanceof CancelledError || /已取消/.test(String(e && e.message))) {
           say("批量作答已被取消。");
           break;
@@ -3076,6 +3685,9 @@ const YZJ_VERSION = "2.0";
         say(`[${i + 1}/${infos.length}] 失败：${why}`);
         histAdd({ at: Date.now(), tmid: String(info.tmid), name: info.name, title: info.title,
                   count: 0, answers: {}, tokens: lastUsage, source: "批量(失败)", score: null, note: why });
+      } finally {
+        if (lease && !keepLease) LicenseGuard.releaseLease(lease);
+        else LicenseGuard.endLease(lease);
       }
       const gap = (CFG.delayEnabled && CFG.delayBetweenMax > 0)
         ? randInt(CFG.delayBetweenMin, CFG.delayBetweenMax) * 60000 : 800;
@@ -3083,6 +3695,13 @@ const YZJ_VERSION = "2.0";
         const deadline = Date.now() + gap;
         while (Date.now() < deadline) {
           if (!alive()) break;
+          try { LicenseGuard.keepalive(); }
+          catch (e) {
+            say(`批量已停止：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+            releaseLock("batch");
+            hideProgress();
+            return;
+          }
           heartbeatLock();
           const waiting = Math.max(0, Math.round((deadline - Date.now()) / 1000));
           showProgress(`批量：等 ${Math.floor(waiting / 60)}:${String(waiting % 60).padStart(2, "0")} 后处理下一套…`);
@@ -4276,6 +4895,7 @@ const YZJ_VERSION = "2.0";
   };
 
   function uaStart(auto) {
+    LicenseGuard.resetFailure();
     const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const st = { active: true, runId, startedAt: Date.now(), done: [], failed: [], attempts: {}, scores: {}, log: [] };
     UA.write(st);
@@ -4327,6 +4947,18 @@ const YZJ_VERSION = "2.0";
 
     while (true) {
       if (!alive()) return;                       // 被停止 / 被新一轮替代 → 退出
+      try { LicenseGuard.keepalive(); }
+      catch (e) {
+        if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+          st = UA.read() || st;
+          UA.write({ ...st, active: false, runId: null, endedAt: Date.now(),
+                     reason: `${CDK_CODE} ${(e && e.message) || "授权校验失败"}` });
+          say(`无人值守已暂停：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+          hideProgress();
+          releaseLock("unattended");
+          return;
+        }
+      }
       st = UA.read();
       // v1.4.5：上限必须在循环里也判。之前只在入口判过一次，进入 while 后就再也不看，
       // 结果设置「单次最多处理任务数 = 20」，一轮却把列表里 58 套全跑完了。
@@ -4362,7 +4994,14 @@ const YZJ_VERSION = "2.0";
       showProgress(`无人值守 ${pos}/${CFG.uaMaxTasks}：${label} 判题中…`);
       say(`无人值守：开始处理「${label}」`);
 
+      let lease = null;
+      let keepLease = false;
       try {
+        LicenseGuard.resetFailure();
+        const leaseMeta = LicenseGuard.taskMeta(next);
+        lease = LicenseGuard.reserve(leaseMeta.key, leaseMeta.taskType);
+        LicenseGuard.attach(next, lease);
+        LicenseGuard.assertHealthy();
         const pre = await serverAnswered(next).catch(() => null);
         if (!alive()) return;
         // v1.4.2：作业提交过就别再交一次（选择题由 uaSkipAnswered 兜底，作业另查一次）
@@ -4398,6 +5037,7 @@ const YZJ_VERSION = "2.0";
             wantFinalize = false;
           }
           wrote = await writeTask(next, judged.questions, judged.byNo);
+          if (wrote && wrote.queued) keepLease = true;
           if (!alive()) return;
           if (wrote.homework) wantFinalize = false;     // 作业提交即生效，不用再走交卷
           say(`  写入 ${wrote.ok}/${wrote.total} 题` + (wrote.skipped ? `（${wrote.skipped} 题留空）` : "")
@@ -4410,7 +5050,9 @@ const YZJ_VERSION = "2.0";
         hideProgress();
 
         if (wantFinalize) {
+          LicenseGuard.assertHealthy();
           const r = await deliverSubmit(next, count);
+          if (r && r.queued) keepLease = true;
           if (!alive()) return;
           if (r.queued) {
             say(`  已排入提交队列：约 ${r.dueInMin} 分钟后自动交卷`);
@@ -4425,6 +5067,7 @@ const YZJ_VERSION = "2.0";
             say("  立即交卷没成功 → 改为排队，稍后重试");
             const mins = Math.max(1, randInt(CFG.delaySubmitMin, CFG.delaySubmitMax));
             enqueueSubmit(next, count, Date.now() + mins * 60000);
+            keepLease = true;
             st.done.push(next.tmid);
             UA.write(st);
           }
@@ -4435,6 +5078,14 @@ const YZJ_VERSION = "2.0";
       } catch (e) {
         st = UA.read() || st;
         if (!alive()) return;
+        if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+          UA.write({ ...st, active: false, runId: null, endedAt: Date.now(),
+                     reason: `${CDK_CODE} ${(e && e.message) || "授权校验失败"}` });
+          say(`无人值守已暂停：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+          hideProgress();
+          releaseLock("unattended");
+          return;
+        }
         if (e instanceof CancelledError || /已取消/.test(String(e && e.message))) {
           say("  你在进度条上点了取消 → 无人值守暂停（答案已写的不受影响）");
           UA.write({ ...st, active: false, runId: null, endedAt: Date.now(), reason: "用户取消" });
@@ -4474,6 +5125,9 @@ const YZJ_VERSION = "2.0";
                   note: `失败第 ${st.attempts[next.tmid]} 次：${why}` });
         UA.write(st);
         hideProgress();
+      } finally {
+        if (lease && !keepLease) LicenseGuard.releaseLease(lease);
+        else LicenseGuard.endLease(lease);
       }
       // 两套之间随机间隔（延迟提交的一部分：避免一口气全做完）
       const gap = (CFG.delayEnabled && CFG.delayBetweenMax > 0)
@@ -4483,6 +5137,18 @@ const YZJ_VERSION = "2.0";
         const deadline = Date.now() + gap;
         while (Date.now() < deadline) {
           if (!alive()) { hideProgress(); return; }      // 等待期间被停止 → 直接退出
+          try { LicenseGuard.keepalive(); }
+          catch (e) {
+            if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+              st = UA.read() || st;
+              UA.write({ ...st, active: false, runId: null, endedAt: Date.now(),
+                         reason: `${CDK_CODE} ${(e && e.message) || "授权校验失败"}` });
+              say(`无人值守已暂停：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+              hideProgress();
+              releaseLock("unattended");
+              return;
+            }
+          }
           heartbeatLock();
           const waiting = Math.max(0, Math.round((deadline - Date.now()) / 1000));
           showProgress(`等待 ${Math.floor(waiting / 60)}:${String(waiting % 60).padStart(2, "0")} 后处理下一套…`);
@@ -4508,12 +5174,38 @@ const YZJ_VERSION = "2.0";
   async function maybeFinalize() {
     const pending = GM_getValue("pendingFinalize", null);
     if (!pending || !pending.tmid) return;
-    if (Date.now() - pending.at > 10 * 60 * 1000) { GM_setValue("pendingFinalize", null); return; }
+    if (Date.now() - pending.at > 10 * 60 * 1000) {
+      GM_setValue("pendingFinalize", null);
+      LicenseGuard.releaseInfo(pending);
+      return;
+    }
     if (!onTestPage() || isHomeworkPage()) return;
     const expected = Number(pending.count) || 0;
     say(`检测到待交卷任务（${expected} 题），等待答题页就绪…`);
-    const res = await finalizeNow(pending, expected);
+    let lease = null;
+    let res = null;
+    try {
+      LicenseGuard.resetFailure();
+      lease = LicenseGuard.adopt(pending.licenseTaskKey, pending.licenseTaskType || "quiz");
+      LicenseGuard.keepalive();
+      res = await finalizeNow(pending, expected);
+    } catch (e) {
+      if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+        say(`待交卷任务已暂停：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+        return;
+      }
+      throw e;
+    } finally {
+      LicenseGuard.endLease(lease);
+    }
     GM_setValue("pendingFinalize", null);
+    if (res && res.ok) {
+      LicenseGuard.completeInfo(pending);
+    } else if (pending.licenseTaskKey && res && res.reason === "not-graded") {
+      enqueueSubmit(pending, expected, Date.now() + 60000);
+    } else {
+      LicenseGuard.releaseInfo(pending);
+    }
     if (pending.unattended) {
       const st = UA.read();
       if (st && st.active) {
@@ -4848,6 +5540,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     say("交卷成功：" + scoreText);
     if (CFG.readScoreAfterFinalize) toast("交卷成功！" + scoreText, 9000);
     await applyScoreAndLearn(info, graded);
+    LicenseGuard.completeInfo(info);
     return { ok: true, score: graded.score, right: graded.right, total: graded.total, graded };
   }
 
@@ -4866,6 +5559,8 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
       submitId: info.submitId, name: info.name, title: info.title, count, dueAt, addedAt: Date.now(),
       // v1.4.2：作业也走同一个队列（提交正文先存下来，到点再加密提交）
       homework: !!info.homework, homeworkid: info.homeworkid || "", homeworkAnswer: info.homeworkAnswer || "",
+      licenseTaskKey: info.licenseTaskKey || "",
+      licenseTaskType: info.licenseTaskType || "",
     });
     q.sort((a, b) => a.dueAt - b.dueAt);
     GM_setValue("submitQueue", q);
@@ -4891,6 +5586,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         say("交卷成功：" + txt);
         if (CFG.readScoreAfterFinalize) toast("交卷成功！" + txt, 9000);
         await applyScoreAndLearn(info, g);
+        LicenseGuard.completeInfo(info);
         return { ok: true, score: g.score, right: g.right, total: g.total };
       }
     }
@@ -4905,11 +5601,16 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     for (const item of all) {
       if (!force && Number(item.dueAt) > Date.now()) continue;
       if (!acquireLock("submitQueue")) { say(lockBusyMessage()); return done; }
+      let lease = null;
       try {
+        LicenseGuard.resetFailure();
+        lease = LicenseGuard.adopt(item.licenseTaskKey, item.licenseTaskType || "queued");
+        LicenseGuard.keepalive();
         // v1.4.2：队列里排的是「作业」——到点直接提交正文
         if (item.homework) {
           if (await homeworkSubmitted(item)) {
             say(`「${item.title || item.name}」这套作业已经在服务器上提交过了，出队。`);
+            LicenseGuard.completeInfo(item);
           } else {
             const mins = Math.max(0, Math.round((Date.now() - item.addedAt) / 60000));
             say(`到点了：提交作业「${item.title || item.name}」（写完已 ${mins} 分钟）`);
@@ -4923,6 +5624,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
             say("延迟提交成功：作业已提交（服务器已确认）。");
             toast(`「${item.title || item.name}」作业已提交`, 9000);
             histUpdate(item.tmid, { note: "延迟提交成功（作业）" });
+            LicenseGuard.completeInfo(item);
             const stHw = UA.read();
             if (stHw && stHw.active) { stHw.done.push(item.tmid); UA.write(stHw); }
           }
@@ -4933,6 +5635,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         const before = await readScore(item);
         if (before && before.graded) {
           say(`「${item.title || item.name}」已经在服务器上处于已交卷状态，出队。`);
+          LicenseGuard.completeInfo(item);
         } else {
           say(`到点了：提交「${item.title || item.name}」（写入已 ${Math.round((Date.now() - item.addedAt) / 60000)} 分钟）`);
           const r = await submitViaApi(item, { quiet: true });
@@ -4951,14 +5654,20 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
           say("延迟交卷成功：" + txt);
           toast(`${item.title || item.name} 延迟交卷成功：${txt}`, 9000);
           await applyScoreAndLearn(item, g);
+          LicenseGuard.completeInfo(item);
           const st = UA.read();
           if (st && st.active) { st.done.push(item.tmid); st.scores[item.tmid] = g.score; UA.write(st); }
         }
         GM_setValue("submitQueue", submitQueueAll().filter((x) => String(x.tmid) !== String(item.tmid)));
         done += 1;
       } catch (e) {
+        if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+          say(`延迟提交队列已暂停：${CDK_CODE} ${(e && e.message) || "授权校验失败"}`);
+          return done;
+        }
         say("延迟交卷出错：" + explainError(e));
       } finally {
+        LicenseGuard.endLease(lease);
         releaseLock();
       }
       await sleep(1500);
@@ -5469,57 +6178,12 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     button.disabled = !!disabled;
   }
 
-  /**
-   * 直接从当前 student-test 页面已经发出的资源请求还原任务上下文。
-   * student-test 的 URL 参数是加密的，但页面自己会请求：
-   *   getModuleStatusAndLastTime?tmid=...&sclassid=...
-   *   getquestionsum?tmid=...&scid=...
-   * 直接打开链接时也能用这两个请求识别当前试卷。
-   */
-  function taskContextFromPage() {
-    if (!onTestPage() || isHomeworkPage()) return null;
-    let tmid = "", sclassid = "", tcid = "", ttid = "";
-    let entries = [];
-    try { entries = performance.getEntriesByType("resource") || []; } catch { entries = []; }
-    for (const entry of entries) {
-      let url;
-      try { url = new URL(String(entry.name || ""), location.href); } catch { continue; }
-      if (/\/getModuleStatusAndLastTime$/i.test(url.pathname)) {
-        tmid ||= url.searchParams.get("tmid") || "";
-        sclassid ||= url.searchParams.get("sclassid") || "";
-        ttid ||= url.searchParams.get("ttid") || "";
-      } else if (/\/v2\/getquestionsum$/i.test(url.pathname)) {
-        tmid ||= url.searchParams.get("tmid") || "";
-        tcid ||= url.searchParams.get("scid") || "";
-      }
-    }
-    if (!tmid || !sclassid) return null;
-    return {
-      tmid, sclassid, tcid, ttid,
-      submitId: "",
-      homeworkid: "",
-      name: "当前测验",
-      title: "",
-      fromPage: true,
-    };
-  }
-
   function recentSavedTask() {
     const saved = GM_getValue("lastTask", null);
-    const validSaved = saved && saved.tmid && Number(saved.at)
-      && Date.now() - Number(saved.at) <= 30 * 60 * 1000 ? saved : null;
-    const fromPage = taskContextFromPage();
-    if (fromPage) {
-      const same = validSaved && String(validSaved.tmid) === String(fromPage.tmid);
-      return {
-        ...(same ? validSaved : {}),
-        ...fromPage,
-        name: (same && validSaved.name) || fromPage.name,
-        title: (same && validSaved.title) || fromPage.title,
-        at: Date.now(),
-      };
-    }
-    return validSaved;
+    if (!saved || !saved.tmid) return null;
+    const at = Number(saved.at) || 0;
+    if (!at || Date.now() - at > 30 * 60 * 1000) return null;
+    return saved;
   }
 
   /** 当前页上下文优先，缺失字段再用刚才点击任务卡留下的信息补齐。 */
@@ -5568,7 +6232,10 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     mask.className = "yzj-mask";
     const rows = choices.map((info, index) => {
       const title = info.title || info.name || "未命名任务";
-      const kind = info.homeworkid ? "作业/练习" : (info.courseTask ? "历史课堂任务" : "测验");
+      const taskType = String(info.taskType || "");
+      const kind = info.homeworkid ? "作业/练习"
+        : (taskType ? (TEACHING_TASK_TYPE_NAME[taskType] || `任务类型 ${taskType}`)
+          : (info.courseTask ? "历史课堂任务" : "测验"));
       const meta = [info.name && info.name !== title ? info.name : "", kind].filter(Boolean).join(" · ");
       return `<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px dashed #e7ebf0">
         <div style="flex:1;min-width:0">
@@ -5659,7 +6326,6 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
       }
       setTaskAnswerButtonState("AI 识别中…", true);
       try {
-        if (saved.fromPage) GM_setValue("lastTask", { ...saved, at: Date.now() });
         await runForTask(saved, null);
       } finally {
         setTaskAnswerButtonState("任务答题", false);
@@ -5701,6 +6367,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
 
     unitEvaluationBusy = true;
     let submitted = false;
+    let lease = null;
     ensurePanel();
     setUnitEvaluationButtonState("读取单元评价…", true);
     try {
@@ -5708,6 +6375,12 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
       say("单元评价：正在读取题目、图片和提交上下文…");
       const loaded = await loadUnitEvaluation();
       hideProgress();
+      LicenseGuard.resetFailure();
+      lease = LicenseGuard.reserve(
+        `unit:${loaded.context.id}:${loaded.context.unitSolutionId}`,
+        "unit"
+      );
+      LicenseGuard.assertHealthy();
       const hasImages = loaded.questions.some((question) => (question.images || []).length > 0);
       say(`单元评价：已读取 ${loaded.questions.length} 题${hasImages ? "，含图片题" : ""}，开始调用 AI…`);
       setUnitEvaluationButtonState("AI 正在作答…", true);
@@ -5720,6 +6393,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         taskName: "单元评价",
         ranges: [[0, loaded.questions.length]],
       });
+      LicenseGuard.assertHealthy();
       const answers = buildUnitEvaluationAnswers(loaded.questions, aiResult);
       const result = Object.assign({}, loaded, answers);
       unitEvaluationState = result;
@@ -5734,7 +6408,9 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
 
       showProgress("正在提交单元评价…");
       setUnitEvaluationButtonState("正在提交…", true);
+      LicenseGuard.assertHealthy();
       await submitUnitEvaluation(loaded.context, answers);
+      LicenseGuard.completeKey(lease.key);
       submitted = true;
       hideProgress();
       const summary = `提交成功：${answers.questAnswers.length} 道客观题、${answers.experAnswers.length} 道问答题。`;
@@ -5748,10 +6424,18 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     } catch (e) {
       hideProgress();
       const message = e && e.message ? e.message : String(e);
-      logLine("error", "单元评价作答失败：" + message);
-      say((e instanceof CancelledError ? "单元评价：已取消。" : "单元评价失败：" + message));
-      if (!(e instanceof CancelledError)) toast("单元评价失败：" + message, 9000);
+      if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+        say(`单元评价已停止：${CDK_CODE} ${message}`);
+      } else {
+        logLine("error", "单元评价作答失败：" + message);
+        say((e instanceof CancelledError ? "单元评价：已取消。" : "单元评价失败：" + message));
+        if (!(e instanceof CancelledError)) toast("单元评价失败：" + message, 9000);
+      }
     } finally {
+      if (lease) {
+        if (!submitted) LicenseGuard.releaseLease(lease);
+        else LicenseGuard.endLease(lease);
+      }
       if (!submitted) {
         unitEvaluationBusy = false;
         setUnitEvaluationButtonState("单元评测", false);
@@ -6027,12 +6711,21 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
      * 完成一份资料：① 建立查看记录 → ② 上报时长 → ③ 回读确认。
      * 少 ① 会被服务端静默拒绝（HTTP 200 但 data:false，回读时长不变）——2026-10-05 实测。
      */
-    async function completeOne(row, { seconds, stuName, log = (m) => logLine("info", m), tick } = {}) {
+    async function completeOne(row, {
+      seconds, stuName, log = (m) => logLine("info", m), tick, alive: isAlive,
+    } = {}) {
       const step = Math.max(1, Number(tick || CFG.tick || 10));
       const item = { ...row, docId: row.docId || row.id, scDocId: row.docId || row.id,
                      scId: row.scId, sclassId: row.stuClassId, kind: kindOf(row), stuName,
                      viewTime: 0, isView: undefined };
+      const checkpoint = () => {
+        if (typeof isAlive === "function" && !isAlive()) return false;
+        LicenseGuard.assertHealthy();
+        return true;
+      };
+      if (!checkpoint()) return { status: "cancelled", item, reason: "用户停止" };
       const before = await readDetail(item.docId, item.sclassId);
+      if (!checkpoint()) return { status: "cancelled", item, reason: "用户停止" };
       item.viewTime = before.viewTime; item.isView = before.isView; item.kind = before.kind;
       item.name = before.name || item.name;
       item.resDocId = before.resDocId || row.resDocId;
@@ -6040,11 +6733,13 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
 
       // ① 打开（文档 judgeDocument / 视频 videoSliceView）
       await openMaterial(item, log);
+      if (!checkpoint()) return { status: "cancelled", item, reason: "用户停止" };
       // ② 建立查看记录
       if (!item.isView) {
         const pre = await api("student/lessonsituation/preViewDocumentOfImage",
           { method: "POST", form: true, body: startViewPayload(item) });
         if (codeOf(pre) !== 200) return { status: "fail", item, reason: `建立查看记录失败（${codeOf(pre)}）` };
+        if (!checkpoint()) return { status: "cancelled", item, reason: "用户停止" };
         log(`  ② 建立查看记录 ok：${item.name.slice(0, 24)}`);
       }
       // ③ 视频：先读上次看到哪儿（页面每次都调）
@@ -6058,13 +6753,17 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         const target = act.target;
         let reported = Math.max(0, item.viewTime || 0);
         while (reported < target) {
+          if (!checkpoint()) return { status: "cancelled", item, reason: "用户停止" };
           reported = Math.min(target, reported + step);
           const body = { ...act.payload, viewTime: reported };
           if (body.totalTime !== undefined) body.totalTime = reported;
           const r = await api(act.endpoint, { method: "POST", form: true, body });
           if (codeOf(r) !== 200) return { status: "fail", item, reason: `上报失败（${codeOf(r)}）` };
           log(`  ③ 上报 ${reported}/${target} 秒`);
-          if (reported < target) await sleep(Math.round(step * 1000 * (0.8 + Math.random() * 0.4)));
+          if (reported < target) {
+            await sleep(Math.round(step * 1000 * (0.8 + Math.random() * 0.4)));
+            if (!checkpoint()) return { status: "cancelled", item, reason: "用户停止" };
+          }
         }
       }
       const after = await readDetail(item.docId, item.sclassId);
@@ -6077,6 +6776,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     // 抄刷题脚本那套：状态落盘 + 代际令牌 + 可停止，页面刷新/跳转后能接着跑。
     const RUN_KEY = "matRun";
     let runToken = 0;                      // 每次启动 +1；旧循环发现对不上就自己退出
+    let activeLease = null;
 
     const runState = () => GM_getValue(RUN_KEY, null) || null;
     const isRunning = () => {
@@ -6336,19 +7036,83 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
         const sec = randInt(state.cfg.min, state.cfg.max);
         const pos = state.total - state.queue.length + 1;
         logLine("info", `[${pos}/${state.total}] ${String(it.resName || it.taskName || "").slice(0, 26)} …`);
-        const r = await completeOne(it, { seconds: sec, tick: state.cfg.tick,
-          stuName: sessionStorage.getItem("login_name") || "", log: (m) => logLine("info", m) });
-        state.queue.shift();
-        if (r.status === "ok" || r.status === "skip") state.done.push(it.docId);
-        else { state.failed.push({ docId: it.docId, name: r.item && r.item.name, reason: r.reason }); logLine("warn", "  × " + r.reason); }
-        const row = rows.find((x) => String(x.docId) === String(it.docId));
-        if (row) row.__state = r.status === "ok" ? `${sec} 秒 ✓` : r.status;
+        let lease = null;
+        let keepLease = false;
+        try {
+          LicenseGuard.resetFailure();
+          const taskKey = `material:${it.docId}:${it.stuClassId || it.sclassId || ""}`;
+          lease = LicenseGuard.reserve(taskKey, "material");
+          activeLease = lease;
+          LicenseGuard.assertHealthy();
+          const r = await completeOne(it, {
+            seconds: sec, tick: state.cfg.tick,
+            stuName: sessionStorage.getItem("login_name") || "",
+            log: (m) => logLine("info", m),
+            alive,
+          });
+          if (!alive() || r.status === "cancelled") {
+            logLine("warn", "本轮已停止，当前资料预留已释放");
+            setBusy(false);
+            return false;
+          }
+          state.queue.shift();
+          if (r.status === "ok") {
+            LicenseGuard.completeKey(taskKey);
+            keepLease = true;
+            state.done.push(it.docId);
+          } else if (r.status === "skip") {
+            state.done.push(it.docId);
+          } else {
+            state.failed.push({ docId: it.docId, name: r.item && r.item.name, reason: r.reason });
+            logLine("warn", "  × " + r.reason);
+          }
+          const row = rows.find((x) => String(x.docId) === String(it.docId));
+          if (row) row.__state = r.status === "ok" ? `${sec} 秒 ✓` : r.status;
+        } catch (e) {
+          if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+            const detail = `${CDK_CODE} 资料自动浏览已停止：${(e && e.message) || "授权校验失败"}`;
+            logLine("error", detail);
+            try { toast(detail, 10000); } catch (_) { /* ignore */ }
+            clearRun();
+            setBusy(false);
+            return false;
+          }
+          if (state.queue[0] === it) state.queue.shift();
+          state.failed.push({
+            docId: it.docId,
+            name: it.resName || it.taskName || "",
+            reason: String((e && e.message) || e),
+          });
+          logLine("warn", "  × " + String((e && e.message) || e));
+        } finally {
+          if (lease && !keepLease) LicenseGuard.releaseLease(lease);
+          else LicenseGuard.endLease(lease);
+          if (activeLease === lease) activeLease = null;
+        }
         saveRun(state);
         if (panelEl) renderRows(panelEl.querySelector("#yzjm-list"), panelEl.querySelector("#yzjm-log"));
         setBusy(true);
         if (state.queue.length) {
           const gap = randInt(state.cfg.gapMin, state.cfg.gapMax);
-          if (gap > 0) { logLine("info", `  …歇 ${gap} 秒再做下一份`); await sleep(gap * 1000); }
+          if (gap > 0) {
+            logLine("info", `  …歇 ${gap} 秒再做下一份`);
+            const deadline = Date.now() + gap * 1000;
+            while (Date.now() < deadline) {
+              if (!alive()) { setBusy(false); return false; }
+              try { LicenseGuard.keepalive(); }
+              catch (e) {
+                if (e instanceof LicenseError || (e && e.code === CDK_CODE)) {
+                  const detail = `${CDK_CODE} 资料自动浏览已暂停：${(e && e.message) || "授权校验失败"}`;
+                  logLine("error", detail);
+                  try { toast(detail, 10000); } catch (_) { /* ignore */ }
+                  clearRun();
+                  setBusy(false);
+                  return false;
+                }
+              }
+              await sleep(Math.min(1000, Math.max(0, deadline - Date.now())));
+            }
+          }
         }
       }
       clearRun();
@@ -6359,6 +7123,10 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
 
     function stopRun() {
       runToken += 1;                       // 让正在跑的循环下一轮就退出
+      if (activeLease) {
+        LicenseGuard.releaseLease(activeLease);
+        activeLease = null;
+      }
       clearRun();
       setBusy(false);
       logLine("warn", "已停止本轮（已经写进去的不受影响；剩下的资料不会自动接着跑）");
@@ -6502,7 +7270,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     selfCheck, serverAnswered, readScore, submitByApi, submitViaApi, verifyGraded,
     finalizeNow, answerOne, judgeTask, writeTask, collectCurrentTestImages, paintCurrentTestAnswers, runForTask, batchAll,
     scheduleAnswerRefresh, ANSWER_REFRESH_DELAY_MS,
-    infoFromCard, infoFromCourseCard, ensureTaskIds, explainError,
+    infoFromCard, infoFromCourseCard, ensureTaskIds, resolveHomeworkContext, explainError,
     histAll, histAdd, histUpdate, histCsv, lowConfItems, unsupportedTypes, openHistory,
     openSettings,
     openLog, logText, logLine, flushLog,
@@ -6520,6 +7288,7 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     budgetFor, typeInstruction, fetchPaperQuestions, mapQuestion,
     SkipError, Q_TYPE, Q_TYPE_NAME, SUPPORTED_Q_TYPES, HOMEWORK_Q_TYPES, BLANK_SEP,
     DEFAULT_SKIP_RULES, SKIP_RULES_VERSION,
+    LicenseGuard, LicenseError, CDK_CODE,
     // v1.4.1 作业/主观题
     DES, mapHomework, judgeHomework, submitHomework, toHtmlAnswer,
     // v1.4.6 面板（方便自动化测试直接开面板/入口）
@@ -6541,5 +7310,8 @@ function askConfirm(title, html, yesLabel = "确认交卷") {
     isHomeworkPage, infoFromHomeworkPage, mergeTaskContext, onTestPage,
     // v1.8.0 资料自动浏览
     materials: MaterialsModule, openMaterials: () => MaterialsModule.openDialog(),
+    // v2.0.5 讨论答疑
+    fetchDiscussionTask, inspectDiscussionTask, judgeDiscussionTask,
+    submitDiscussion, plainDiscussionAnswer, TEACHING_TASK_TYPE_NAME,
   };
 })();

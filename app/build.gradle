@@ -23,8 +23,8 @@ android {
         applicationId "com.yzj.client"
         minSdk 26
         targetSdk 34
-        versionCode 20002
-        versionName "2.0-beta.2"
+        versionCode 20004
+        versionName "2.0.1"
         manifestPlaceholders = [controlPermission: "com.yzj.client.release.permission.CONTROL"]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -73,6 +73,7 @@ android {
 }
 
 dependencies {
+    androidTestImplementation "junit:junit:4.13.2"
     androidTestImplementation "androidx.test:runner:1.6.2"
     androidTestImplementation "androidx.test.ext:junit:1.2.1"
 }
@@ -94,9 +95,10 @@ gradle.taskGraph.whenReady { graph ->
 // Prefer the integrated V2 quiz script when building from the main working tree.
 // The committed asset is authoritative in standalone repository checkouts.
 def syncUserscripts = tasks.register('syncUserscripts', Copy) {
-    def quizV2 = rootProject.file('../quiz/csgmooc-helper.user-V2.0.js')
+    def quizV2 = rootProject.file('../quiz-helper/csgmooc-helper.user-V2.0.js')
+    def legacyV2 = rootProject.file('../quiz/csgmooc-helper.user-V2.0.js')
     def quizLegacy = rootProject.file('../quiz/csgmooc-helper.user.js')
-    def quizSrc = quizV2.exists() ? quizV2 : quizLegacy
+    def quizSrc = quizV2.exists() ? quizV2 : (legacyV2.exists() ? legacyV2 : quizLegacy)
     onlyIf { quizSrc.exists() }
     if (quizSrc.exists()) {
         from(quizSrc) { rename { 'yzj-quiz.user.js' } }

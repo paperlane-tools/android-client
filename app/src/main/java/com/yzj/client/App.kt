@@ -12,6 +12,7 @@ class App : Application() {
         val process = currentProcessName()
         AppLog.app(this, "App", "process start: $process")
         installCrashLogger()
+        LicenseManager.startHeartbeat(this)
         val suffix = process.substringAfter(":", "main").ifEmpty { "main" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { WebView.setDataDirectorySuffix("yzj_$suffix") }

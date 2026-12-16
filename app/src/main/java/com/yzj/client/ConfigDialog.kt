@@ -17,6 +17,9 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Form-based configuration editor. No hand-written JSON.
@@ -361,6 +364,95 @@ object ConfigDialog {
             after?.invoke()
         }
 
+        if (slot < 0) {
+            val licenseCard = section("卡密与次数")
+            val licenseStatus = Ui.text(activity, "", 12, Ui.MUTED).apply {
+                setPadding(0, 0, 0, Ui.dp(activity, 8))
+            }
+            fun refreshLicenseView() {
+                val st = LicenseManager.status(activity, -1)
+                val active = st.optBoolean("active")
+                val remaining = st.optInt("remainingCredits")
+                val online = st.optLong("onlineMsSinceActivation")
+                val elapsed = st.optLong("elapsedSinceActivationMs")
+                val lastActivated = st.optLong("lastActivatedAt")
+                val done = st.optInt("completedTasksSinceActivation")
+                val timeOk = st.optBoolean("lastCheckOk", true)
+                licenseStatus.text = if (!active) {
+                    "未激活 · cdk-502\n卡密只限制自动任务，人工功能可继续使用"
+                } else {
+                    val lastText = if (lastActivated > 0L) {
+                        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+                            .format(Date(lastActivated))
+                    } else "-"
+                    "已激活 · 剩余 $remaining 次 · 已完成 $done 个自动任务\n" +
+                        "最近激活 $lastText · 本次已运行 ${formatDuration(elapsed)}\n" +
+                        "可信累计在线 ${formatDuration(online)}" +
+                        if (!timeOk) " · 联网校时失败（cdk-502）"
+                        else if (remaining <= 0) " · 次数不足（cdk-502）" else ""
+                }
+                licenseStatus.setTextColor(
+                    if (active && remaining > 0 && timeOk) Ui.ACCENT else Ui.WARN
+                )
+            }
+            val machine = LicenseManager.machineCode(activity)
+            licenseCard.addView(Ui.text(activity, "机器码（一机一码）", 12, Ui.MUTED))
+            val machineRow = Ui.row(activity)
+            machineRow.addView(Ui.text(activity, machine, 13, Ui.TEXT).apply {
+                typeface = android.graphics.Typeface.MONOSPACE
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            machineRow.addView(Ui.button(activity, "复制", false).apply {
+                setOnClickListener {
+                    val cm = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                        as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(
+                        android.content.ClipData.newPlainText("yzj-machine-code", machine)
+                    )
+                    Toast.makeText(activity, "机器码已复制", Toast.LENGTH_SHORT).show()
+                }
+            })
+            licenseCard.addView(machineRow)
+            licenseCard.addView(licenseStatus)
+            val codeInput = field("", "粘贴 YZJ1... 卡密")
+            codeInput.textSize = 12.5f
+            licenseCard.addView(codeInput, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            val activate = Ui.button(activity, "激活并累加次数", true)
+            licenseCard.addView(activate, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(activity, 4) })
+            refreshLicenseView()
+            activate.setOnClickListener {
+                val code = codeInput.text.toString().trim()
+                if (code.isEmpty()) {
+                    Toast.makeText(activity, "请先粘贴卡密", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                activate.isEnabled = false
+                activate.text = "正在联网校验…"
+                Thread {
+                    val result = LicenseManager.activate(activity, code)
+                    activity.runOnUiThread {
+                        activate.isEnabled = true
+                        activate.text = "激活并累加次数"
+                        refreshLicenseView()
+                        if (result.optBoolean("ok")) {
+                            codeInput.setText("")
+                            Toast.makeText(activity,
+                                result.optString("message", "激活成功"),
+                                Toast.LENGTH_LONG).show()
+                            after?.invoke()
+                        } else {
+                            val msg = "${result.optString("code", "cdk-502")} " +
+                                result.optString("message", "激活失败")
+                            Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }
+        }
+
         val actions = Ui.row(activity)
         val save = Ui.button(activity, "保存", false)
         val apply = Ui.button(activity, if (slot >= 0) "保存并应用到本实例" else "保存并应用全部", true)
@@ -440,5 +532,12 @@ object ConfigDialog {
         loadIntoForm(initialCfg, initialName)
 
         dialog.show()
+    }
+
+    private fun formatDuration(ms: Long): String {
+        val totalMinutes = (ms.coerceAtLeast(0L) / 60_000L)
+        val hours = totalMinutes / 60
+        val minutes = totalMinutes % 60
+        return if (hours > 0) "${hours}小时${minutes}分" else "${minutes}分"
     }
 }

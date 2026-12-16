@@ -32,6 +32,7 @@ import java.util.Locale
 class MainActivity : Activity() {
     private lateinit var list: LinearLayout
     private lateinit var summary: TextView
+    private lateinit var licenseView: TextView
     private var pendingBankSlot = -1
     private var pendingExportSlot = -1
 
@@ -69,9 +70,13 @@ class MainActivity : Activity() {
             .apply { setPadding(0, Ui.dp(this@MainActivity, 6), 0, Ui.dp(this@MainActivity, 6)) })
 
         summary = Ui.text(this, "", 12, Ui.MUTED).apply {
-            setPadding(0, 0, 0, Ui.dp(this@MainActivity, 12))
+            setPadding(0, 0, 0, Ui.dp(this@MainActivity, 4))
         }
         root.addView(summary)
+        licenseView = Ui.text(this, "", 12, Ui.MUTED).apply {
+            setPadding(0, 0, 0, Ui.dp(this@MainActivity, 10))
+        }
+        root.addView(licenseView)
 
         val addRow = Ui.row(this)
         addRow.addView(Ui.button(this, "+ 添加实例", false).apply {
@@ -112,6 +117,7 @@ class MainActivity : Activity() {
 
         setContentView(scroll)
         rebuild()
+        scroll.post { AnnouncementDialog.maybeShow(this@MainActivity) }
     }
 
     override fun onResume() {
@@ -126,58 +132,83 @@ class MainActivity : Activity() {
     }
 
     private fun batchBar(): View {
-        val row = Ui.row(this).apply { setPadding(0, Ui.dp(this@MainActivity, 10), 0, 0) }
-        row.addView(Ui.button(this, "全部启动", true).apply {
-            setOnClickListener {
-                for (i in 0 until InstanceStore.count(this@MainActivity)) startAccount(i, false)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, Ui.dp(this@MainActivity, 12), 0, 0)
+        }
+
+        fun addGroup(title: String, actions: List<Pair<String, () -> Unit>>) {
+            val card = Ui.card(this)
+            card.addView(Ui.text(this, title, 13, Ui.ACCENT).apply {
+                setPadding(0, 0, 0, Ui.dp(this@MainActivity, 4))
+            })
+            var row: LinearLayout? = null
+            actions.forEachIndexed { index, (label, action) ->
+                if (index % 3 == 0) {
+                    row = Ui.row(this)
+                    card.addView(row, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ))
+                }
+                addAction(row!!, label, false, action)
             }
-        })
-        row.addView(Ui.button(this, "全部停止", false).apply {
-            setOnClickListener {
+            box.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = Ui.dp(this@MainActivity, 8) })
+        }
+
+        addGroup("实例管理", listOf(
+            "全部启动" to {
+                for (i in 0 until InstanceStore.count(this@MainActivity)) startAccount(i, false)
+            },
+            "全部停止" to {
                 for (i in 0 until InstanceStore.count(this@MainActivity)) {
                     sendControl(AccountActivity.ACTION_STOP, i)
                 }
+            },
+            "全部重置" to { confirmResetAll() }
+        ))
+        addGroup("配置与授权", listOf(
+            "统一配置" to {
+                ConfigDialog.show(this@MainActivity, -1) { refreshStatus() }
+            },
+            "应用到全部" to { chooseProfileForAll() },
+            "导入配置" to { importConfig() },
+            "导出配置" to { exportConfig() }
+        ))
+        addGroup("会话与运行", listOf(
+            "全部启动" to {
+                for (i in 0 until InstanceStore.count(this@MainActivity)) startAccount(i, false)
+            },
+            "全部停止" to {
+                for (i in 0 until InstanceStore.count(this@MainActivity)) {
+                    sendControl(AccountActivity.ACTION_STOP, i)
+                }
+            },
+            (if (SessionKeeper.isRunning) "停止会话保活" else "12h 会话保活") to {
+                if (SessionKeeper.isRunning) {
+                    SessionKeeper.stop(this@MainActivity)
+                    toast("会话保活已停止")
+                } else {
+                    ensureNotificationPermission()
+                    SessionKeeper.start(this@MainActivity)
+                    toast("会话保活已启动，每 10 分钟检查一次")
+                }
+                rebuild()
             }
-        })
-        row.addView(Ui.button(this, "全部重置", false).apply {
-            setOnClickListener { confirmResetAll() }
-        })
-        row.addView(Ui.button(this, "配置应用到全部", false).apply {
-            setOnClickListener { chooseProfileForAll() }
-        })
-        row.addView(Ui.button(this, "导出配置", false).apply {
-            setOnClickListener { exportConfig() }
-        })
-        row.addView(Ui.button(this, "导入配置", false).apply {
-            setOnClickListener { importConfig() }
-        })
-        row.addView(Ui.button(this, "APP 日志", false).apply {
-            setOnClickListener {
+        ))
+        addGroup("日志与维护", listOf(
+            "APP 日志" to {
                 LogDialog.showApp(this@MainActivity) { exportDiagnostics() }
-            }
-        })
-        row.addView(Ui.button(this, "导出诊断包", false).apply {
-            setOnClickListener { exportDiagnostics() }
-        })
-        val keep = Ui.button(this,
-            if (SessionKeeper.isRunning) "停止会话保活" else "12h 会话保活", false)
-        keep.setOnClickListener {
-            if (SessionKeeper.isRunning) {
-                SessionKeeper.stop(this@MainActivity)
-                keep.text = "12h 会话保活"
-                toast("会话保活已停止")
-            } else {
-                ensureNotificationPermission()
-                SessionKeeper.start(this@MainActivity)
-                keep.text = "停止会话保活"
-                toast("会话保活已启动，每 10 分钟检查一次")
-            }
-        }
-        row.addView(keep)
-        row.addView(Ui.button(this, "刷新", false).apply {
-            setOnClickListener { refreshStatus() }
-        })
-        return HorizontalScrollView(this).apply { addView(row) }
+            },
+            "实例日志" to { chooseInstanceLog() },
+            "导出诊断包" to { exportDiagnostics() },
+            "刷新" to { refreshStatus() },
+            "公告" to { AnnouncementDialog.show(this@MainActivity) }
+        ))
+        return box
     }
 
     private fun rebuild() {
@@ -303,6 +334,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatus() {
+        refreshLicenseSummary()
         val count = InstanceStore.count(this)
         val now = System.currentTimeMillis()
         for (i in 0 until count) {
@@ -359,6 +391,23 @@ class MainActivity : Activity() {
             "会话保活 ${if (SessionKeeper.isRunning) "开" else "关"}"
     }
 
+    private fun refreshLicenseSummary() {
+        val st = LicenseManager.status(this, -1)
+        val active = st.optBoolean("active")
+        val remaining = st.optInt("remainingCredits")
+        val completed = st.optInt("completedTasksSinceActivation")
+        val timeOk = st.optBoolean("lastCheckOk", true)
+        licenseView.text = when {
+            !active -> "授权：未激活 · cdk-502"
+            !timeOk -> "授权：剩余 $remaining 次 · cdk-502（联网校时失败）"
+            remaining <= 0 -> "授权：剩余 0 次 · cdk-502"
+            else -> "授权：剩余 $remaining 次 · 本次激活后已完成 $completed 个自动任务"
+        }
+        licenseView.setTextColor(
+            if (active && remaining > 0 && timeOk) Ui.ACCENT else Ui.WARN
+        )
+    }
+
     private fun showPreview(slot: Int, hasStatus: Boolean) {
         val image = previews[slot] ?: return
         val placeholder = placeholders[slot] ?: return
@@ -381,6 +430,18 @@ class MainActivity : Activity() {
             putExtra("slot", slot)
             putExtra("log_mode", logMode)
         })
+    }
+
+    private fun chooseInstanceLog() {
+        val count = InstanceStore.count(this)
+        val labels = (0 until count).map { InstanceStore.label(it) }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("选择要查看的实例日志")
+            .setItems(labels) { _, which ->
+                LogDialog.showInstance(this, which) { exportDiagnostics() }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun chooseProfileForAll() {
@@ -431,6 +492,7 @@ class MainActivity : Activity() {
         SecureStore.remove(this, SecureStore.sessionName(slot))
         StatusStore.delete(this, slot)
         PreviewStore.delete(this, slot)
+        LicenseManager.releaseSlotReservations(this, slot)
         val prefs = getSharedPreferences("yzj_gm", MODE_PRIVATE)
         val editor = prefs.edit()
         val prefix = "slot$slot:"
